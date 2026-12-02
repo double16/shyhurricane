@@ -73,7 +73,15 @@ def test_invalid_memory_configuration(name, value, monkeypatch):
 
 def test_managed_container_create_reuse_start_and_validate(monkeypatch, tmp_path):
     storage = tmp_path / "graph"
-    info = {"Mounts": [{"Source": str(storage), "Destination": "/data"}], "State": {"Running": True}}
+    info = {
+        "Mounts": [
+            {"Source": str(storage), "Destination": "/data"},
+            {"Source": str(storage / "logs"), "Destination": "/logs"},
+        ],
+        "State": {"Running": True},
+    }
+    monkeypatch.setattr(database, "database_user", lambda *args: "501:0")
+    monkeypatch.setattr("shyhurricane.db.database_user", lambda *args, **kwargs: "501:0")
     commands = []
     inspections = iter([None, info, info, {**info, "State": {"Running": False}}, info, None, None])
     monkeypatch.setattr(database, "_inspect_container", lambda name: next(inspections))
@@ -205,12 +213,17 @@ def test_managed_host_create_reuse_and_restart(monkeypatch, tmp_path):
     monkeypatch.setattr(database, "managed_network", lambda: "host")
     monkeypatch.setattr(database, "_find_available_port", lambda host: 12345)
     commands = []
+    monkeypatch.setattr(database, "database_user", lambda *args: "501:0")
+    monkeypatch.setattr("shyhurricane.db.database_user", lambda *args, **kwargs: "501:0")
     environment = database.memory_environment() + [
         "NEO4J_server_bolt_listen__address=127.0.0.1:12345",
     ]
     info = {
         "HostConfig": {"NetworkMode": "host"},
-        "Mounts": [{"Source": str(tmp_path), "Destination": "/data"}],
+        "Mounts": [
+            {"Source": str(tmp_path), "Destination": "/data"},
+            {"Source": str(tmp_path / "logs"), "Destination": "/logs"},
+        ],
         "Config": {"Env": environment},
         "State": {"Running": True},
     }
@@ -222,6 +235,7 @@ def test_managed_host_create_reuse_and_restart(monkeypatch, tmp_path):
     for _ in range(3):
         assert resolve_uri(str(tmp_path)) == "bolt://127.0.0.1:12345"
     command = commands[0]
+    assert command[command.index("--user") + 1] == "501:0"
     assert command[command.index("--network") + 1] == "host"
     assert "-p" not in command
     assert "NEO4J_server_default__listen__address=127.0.0.1" in command

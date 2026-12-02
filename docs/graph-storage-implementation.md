@@ -25,6 +25,46 @@ addresses, and detail recipes refer to retained IR ranges instead of duplicating
 Tests verify that 1,000 small values create no segment files and forty 128 KiB values share one segment.
 This preserves the small-file overhead benefit of the previous SQLite payload store.
 
+## JavaScript IR memory bounds
+
+Analyzer output uses JSONL records for summary and full-archive arrays, including component
+membership. Metadata does not embed the full archive. A final record marks completed output;
+malformed records and incomplete versioned streams fail explicitly. Node writes records
+synchronously so a slow Docker pipe cannot queue the complete serialized output in memory.
+
+Python indexes record ranges in the temporary stream. Retained IR uses a versioned descriptor
+with ordered, content-addressed chunks of at most 500 records or 4 MiB decoded, except for a
+single oversized record subject to the existing artifact limit. Chunks use the existing packed
+payload store; ownership edges from descriptors retain their chunks through cache eviction and
+cleanup. Existing JSON dictionary IR remains readable. General artifact reads continue to reject
+invalid JSON rather than returning untyped bytes.
+
+Archive checkpoints use descriptor content rather than temporary filenames. Discovery archives
+records in bounded batches and derives isolated-node recipes using a temporary SQLite membership
+index. Detail expansion reads only selected edge chunks, then streams node chunks and retains only
+selected endpoints. Node selection similarly retains only requested IDs. This is an offline scan
+of one retained input, not a graph-catalog scan or an interactive inventory query.
+
+Each parser invocation owns a private temporary directory. Reader closure removes analyzer output
+on success, error, or archive yield; the parent also removes the directory after worker termination.
+Temporary membership indexes share that directory when running in the parser.
+
+Run the isolated memory regression with:
+
+```shell
+KMP_DUPLICATE_LIB_OK=TRUE UV_CACHE_DIR="$PWD/.uv-cache" \
+  uv run pytest tests/graph/test_parser_efficiency.py -q -s
+```
+
+The deterministic synthetic cases match the retained case's node/edge counts and double them:
+171,175/146,817 and 342,350/293,634. Decoded record payloads are approximately 75.2 MB and
+150.7 MB, respectively, exceeding the retained case's 70,862,815-byte JSON IR size. These are
+synthetic records, not a replay of the production-derived fixture. One local run measured peak
+Python RSS growth of approximately 155 MiB and 156 MiB, with 13.7 and 27.5 seconds for persistence,
+archival, bounded projection, expansion, and reopen. The projection retained 10,000 nodes and
+19,997 relationships in both cases. Measurements exclude analyzer AST construction, initial
+source generation, Neo4j publication, and total assessment disk requirements.
+
 ## Durability and lifecycle
 
 - Segment bytes and directory entries are synchronized before SQLite commits payload locations.

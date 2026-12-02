@@ -3,6 +3,7 @@
 import io
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -10,7 +11,7 @@ import psutil
 import pytest
 
 from shyhurricane.graph import parser_worker
-from shyhurricane.graph.model import Projection, projection_snapshot
+from shyhurricane.graph.model import Projection, compact_event, projection_snapshot
 
 
 @pytest.mark.parametrize("failure", [
@@ -45,16 +46,32 @@ def test_parent_bounds_and_reaps_parser(tmp_path, event, monkeypatch, failure):
 
     def start(*args, **kwargs):
         request = json.load(kwargs["stdin"])
+        workspace = Path(request["output"]).parent
+        (workspace / "unclosed-ir.jsonl").write_text("interrupted IR")
+        (workspace / "graph-ir-index").mkdir()
+        (workspace / "graph-ir-index" / "index.sqlite").write_bytes(b"interrupted index")
         assert (request["snapshot_path"] is not None) is (failure == "offline")
         if failure != "missing":
-            from pathlib import Path
 
             Path(request["output"]).with_suffix(".tmp").write_text("interrupted output")
 
-            Path(request["output"]).write_text("{" if failure == "malformed" else json.dumps(
-                {"error": "bad input"} if failure == "error" else
-                {"archive_pending": True} if failure == "pending" else projection_snapshot(Projection(capture))
-            ))
+            out = Path(request["output"])
+            if failure == "malformed":
+                out.write_text("{")
+            elif failure == "error":
+                out.write_text(json.dumps({"type": "error", "data": {"error": "bad input"}}) + "\n")
+            elif failure == "pending":
+                out.write_text(json.dumps({"type": "metadata", "data": {"archive_pending": True}}) + "\n")
+            else:
+                snapshot = projection_snapshot(Projection(capture))
+                with out.open("w") as f:
+                    metadata = {k: v for k, v in snapshot.items() if k not in {"nodes", "edges", "evidence"}}
+                    json.dump({"type": "metadata", "data": metadata}, f)
+                    f.write("\n")
+                    for name in ("nodes", "edges", "evidence"):
+                        for k, v in snapshot[name].items():
+                            json.dump({"type": name, "key": k, "data": v}, f)
+                            f.write("\n")
         return process
 
     monkeypatch.setattr(parser_worker.subprocess, "Popen", start)
@@ -67,10 +84,12 @@ def test_parent_bounds_and_reaps_parser(tmp_path, event, monkeypatch, failure):
         with pytest.raises((ValueError, TimeoutError)):
             parser_worker.parse(capture, artifacts)
     else:
-        assert parser_worker.parse(capture, artifacts).event == capture
+        assert parser_worker.parse(capture, artifacts).event == compact_event(capture)
     cleanup.assert_called_once()
     assert not list(tmp_path.rglob("shyhurricane-parse-*.json"))
     assert not list(tmp_path.rglob("shyhurricane-parse-*.tmp"))
+    assert not list(tmp_path.rglob("unclosed-ir.jsonl"))
+    assert not list(tmp_path.rglob("graph-ir-index"))
     assert not (tmp_path / "snapshot.json").exists()
 
 
@@ -111,10 +130,19 @@ def test_child_writes_atomic_snapshot_or_explicit_error(tmp_path, event, monkeyp
     monkeypatch.setattr(parser_worker.logging, "disable", lambda level: None)
     parser_worker.main()
     artifacts.close.assert_called_once()
-    result = json.loads(output.read_text())
+    result = {}
+    with output.open("r") as f:
+        for line in f:
+            item = json.loads(line)
+            if item["type"] == "metadata":
+                result.update(item["data"])
+            elif item["type"] in {"nodes", "edges", "evidence"}:
+                result.setdefault(item["type"], {})[item["key"]] = item["data"]
+            elif item["type"] == "error":
+                result = item["data"]
     assert ("error" in result) is (failure is True)
     if failure == "pending":
-        assert result == {"archive_pending": True}
+        assert result.get("archive_pending") is True
     if failure is True:
         assert result["diagnostic"]["stage"] == "extraction"
         assert result["diagnostic"]["type"] == "ValueError"
@@ -164,9 +192,9 @@ def test_real_subprocess_matches_direct_extraction(graph_paths, event, body, mim
     artifacts = ArtifactStore("db")
     try:
         capture = artifacts.register(event(body=body, mime=mime))
-        isolated = projection_snapshot(parser_worker.parse(capture, artifacts))
+        isolated = parser_worker.parse(capture, artifacts)
         direct = projection_snapshot(extract(capture, artifacts))
-        assert isolated == direct
+        assert projection_snapshot(isolated) == direct
         assert artifacts.connection.execute("SELECT count(*) FROM main.refs").fetchone()[0] >= 0
     finally:
         artifacts.close()
@@ -191,7 +219,12 @@ def test_child_initialization_error_retains_safe_traceback(tmp_path, event, monk
     monkeypatch.setattr(parser_worker.sys, "stdin", io.StringIO(json.dumps(request)))
     monkeypatch.setattr(parser_worker.logging, "disable", lambda level: None)
     parser_worker.main()
-    result = json.loads(output.read_text())
+    result = {}
+    with output.open("r") as f:
+        for line in f:
+            item = json.loads(line)
+            if item["type"] == "error":
+                result = item["data"]
     assert result["diagnostic"]["stage"] == "initialization"
     assert result["diagnostic"]["type"] == "ValueError"
     assert result["diagnostic"]["traceback"]

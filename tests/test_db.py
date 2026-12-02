@@ -299,13 +299,14 @@ def test_start_qdrant_docker_creates_starts_reuses_and_errors(monkeypatch, tmp_p
     created_info["Mounts"] = [{"Source": str(tmp_path / "create"), "Destination": "/qdrant/storage"}]
     started_info = docker_inspect()
     started_info["Mounts"] = [{"Source": str(tmp_path / "start"), "Destination": "/qdrant/storage"}]
-    inspect_values = iter([None, created_info, docker_inspect(running=False), started_info])
+    inspect_values = iter([None, created_info, {**started_info, "State": {"Running": False}}, started_info])
 
     def inspect(name):
         return next(inspect_values)
 
     monkeypatch.setattr(db, "_inspect_container", inspect)
     monkeypatch.setattr(db, "_run", lambda cmd, check=True: commands.append(cmd))
+    monkeypatch.setattr(db, "database_user", lambda *args, **kwargs: "501:0")
     ports = iter([49201, 49201, 49202])
     monkeypatch.setattr(db, "_find_available_port", lambda host: next(ports))
 
@@ -317,6 +318,7 @@ def test_start_qdrant_docker_creates_starts_reuses_and_errors(monkeypatch, tmp_p
     assert ["docker", "pull", "qdrant/qdrant:v1"] in commands
     assert any(cmd[:3] == ["docker", "run", "-d"] for cmd in commands)
     create_command = next(cmd for cmd in commands if cmd[:3] == ["docker", "run", "-d"])
+    assert create_command[create_command.index("--user") + 1] == "501:0"
     assert create_command[-1] == "qdrant/qdrant:v1"
     assert "qdrant/qdrant:latest" not in create_command
     assert "127.0.0.1:49201:6333" in create_command
@@ -524,3 +526,32 @@ async def test_facets_propagate_index_creation_failure():
 @pytest.fixture(autouse=True)
 def managed_bridge_default(monkeypatch):
     monkeypatch.setenv("MANAGED_DATABASE_NETWORK", "bridge")
+
+@pytest.mark.parametrize(
+    "responses, expected",
+    [
+        ([(0, "USER 7474:7474")], "7474:7474"),
+        ([(73, "USER 7474:7474\nFAILED /logs\nOWNER 501:0"), (0, "USER 501:0")], "501:0"),
+        ([(73, "USER 7474:7474\nFAILED /logs\nOWNER 7474:7474")], None),
+        ([(125, "")], None),
+    ],
+)
+def test_database_user_probe(monkeypatch, tmp_path, responses, expected):
+    outcomes = iter(responses)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        code, output = next(outcomes)
+        return subprocess.CompletedProcess(command, code, stdout=output, stderr="")
+
+    monkeypatch.setattr(db.subprocess, "run", run)
+    mounts = [(tmp_path, "/data"), (tmp_path / "logs", "/logs")]
+    if expected:
+        assert db.database_user("db:test", mounts, "neo4j") == expected
+        assert ":/logs:rw" in " ".join(commands[-1])
+        if expected == "501:0":
+            assert commands[-1][commands[-1].index("--user") + 1] == expected
+    else:
+        with pytest.raises(RuntimeError, match="permission probe failed|No writable container user"):
+            db.database_user("db:test", mounts, "neo4j")

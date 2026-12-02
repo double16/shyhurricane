@@ -141,8 +141,13 @@ class ArtifactStore:
                                             (time.time(), reference))
                 return value
             value = factory()
-            with self.connection:
-                self.blobs.put(reference, value, cache=True)
+            try:
+                with self.connection:
+                    self.blobs.put(reference, value, cache=True)
+            except BaseException:
+                if hasattr(value, "close"):
+                    value.close()
+                raise
             return value
 
     def archive_analysis(self, key, factory):
@@ -153,9 +158,14 @@ class ArtifactStore:
         if row:
             return self.read(row[0])
         value = self.cached(key, factory)
-        with self.connection:
-            ref = self.write(key, value)
-            self.connection.execute("INSERT OR IGNORE INTO graph_archive_inputs VALUES (?,?)", (key, ref))
+        try:
+            with self.connection:
+                ref = self.write(key, value)
+                self.connection.execute("INSERT OR IGNORE INTO graph_archive_inputs VALUES (?,?)", (key, ref))
+        except BaseException:
+            if hasattr(value, "close"):
+                value.close()
+            raise
         return value
 
     def release_archive_analysis(self, key):

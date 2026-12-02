@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -192,25 +193,34 @@ def test_analyzer_operational_failures_and_limits(event, monkeypatch, caplog):
     monkeypatch.setattr("shyhurricane.graph.extract.MAX_BYTES", 2)
     assert "limit" in extract(event(body="long")).gaps[0]
     assert extract({**event(), "backfill": True}).gaps
-    monkeypatch.setattr(
-        "shyhurricane.graph.extract.subprocess.run", lambda *a, **kw: type("Result", (), {"stdout": '{"nodes":[]}'})()
-    )
-    assert run_javascript("source", "a.js") == {"nodes": []}
+    def mock_run(*a, **kw):
+        if "stdout" in kw and hasattr(kw["stdout"], "write"):
+            kw["stdout"].write(b'{"type":"metadata","data":{}}\n')
+        return type("Result", (), {"stdout": b'{"type":"metadata","data":{}}\n'})()
+
+    monkeypatch.setattr("shyhurricane.graph.extract.subprocess.run", mock_run)
+    assert run_javascript("source", "a.js") == {"source_sha256": hashlib.sha256(b"source").hexdigest()}
 
 
 def test_real_ast_output_connects_to_projection(event):
     analyzer = Path("src/docker/unix_command/graph-analysis/analyze.cjs").resolve()
 
     def runner(source, filename):
-        return json.loads(
-            subprocess.run(
-                ["node", str(analyzer)],
-                input=json.dumps({"source": source, "filename": filename}),
-                text=True,
-                capture_output=True,
-                check=True,
-            ).stdout
-        )
+        raw = subprocess.run(
+            ["node", str(analyzer)],
+            input=json.dumps({"source": source, "filename": filename}),
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+        result = {}
+        for line in raw.strip().split("\n"):
+            item = json.loads(line)
+            if item["type"] == "metadata":
+                result.update(item["data"])
+            elif item["type"] != "end":
+                result.setdefault(item["type"], []).append(item["data"])
+        return result
 
     graph = extract(
         event(url="https://example.com/app.js", body="const x=location.hash; eval(x);", mime="text/javascript"),
@@ -279,19 +289,22 @@ def test_summary_policy_cache_separation_and_source_preparation(graph_paths, eve
     calls = []
 
     def run(*args, **kwargs):
-        request = json.loads(kwargs["input"])
+        request_input = kwargs.get("input")
+        if isinstance(request_input, bytes):
+            request_input = request_input.decode("utf-8")
+        request = json.loads(request_input)
         calls.append(request)
         result = {
-            "nodes": [],
-            "edges": [],
-            "references": [],
             "analysis": {
                 "mode": request["mode"],
                 "retained_nodes": 0,
                 "retained_edges": 0,
             },
         }
-        return type("Result", (), {"stdout": json.dumps(result)})()
+        content = (json.dumps({"type": "metadata", "data": result}) + "\n").encode("utf-8")
+        if "stdout" in kwargs and hasattr(kwargs["stdout"], "write"):
+            kwargs["stdout"].write(content)
+        return type("Result", (), {"stdout": content})()
 
     monkeypatch.setattr("shyhurricane.graph.extract.subprocess.run", run)
     capture = event(url="https://example.com/renamed.js", mime="text/javascript", body=source)
@@ -977,3 +990,33 @@ def test_fetched_module_ignores_malformed_declaration_metadata(event):
     )
     module = next(node for node in graph.nodes.values() if node["kind"] == "module_definition")
     assert "declaring_reference_ids" not in module
+
+
+@pytest.mark.parametrize("failure", [None, "pending", "error"])
+def test_file_backed_ir_closes_after_archival(graph_paths, event, tmp_path, monkeypatch, failure):
+    from shyhurricane.graph.archive_checkpoint import ArchivePending
+    from shyhurricane.graph.extract import IRResult
+
+    path = tmp_path / "ir.jsonl"
+    path.write_text('{"type":"metadata","data":{}}\n')
+    result = IRResult(path, unlink_on_close=True)
+    artifacts = ArtifactStore("db")
+    monkeypatch.setattr(artifacts, "archive_analysis", lambda *args: result)
+
+    def archive(*args, **kwargs):
+        if failure == "pending":
+            raise ArchivePending()
+        if failure == "error":
+            raise ValueError("archive failed")
+
+    monkeypatch.setattr("shyhurricane.graph.extract.archive_ir", archive)
+    capture = event(url="https://example.com/app.js", body="const x = 1;", mime="text/javascript")
+    try:
+        if failure == "pending":
+            with pytest.raises(ArchivePending):
+                extract(capture, artifacts, javascript_runner=lambda *args: result)
+        else:
+            extract(capture, artifacts, javascript_runner=lambda *args: result)
+        assert not path.exists()
+    finally:
+        artifacts.close()

@@ -7,6 +7,7 @@ import os
 import posixpath
 import re
 import subprocess
+import tempfile
 import time
 from http.cookies import CookieError, SimpleCookie
 from urllib.parse import parse_qsl, urlsplit
@@ -18,6 +19,7 @@ from shyhurricane.command_image import unix_command_image
 from shyhurricane.graph.analyzer_diagnostics import stderr_summary
 from shyhurricane.graph.artifacts import recovered_sources
 from shyhurricane.graph.discovery_manifest import archive_ir, markup_emitter
+from shyhurricane.graph.ir import IRReader, IRResult
 from shyhurricane.graph.markup import scan_markup, scan_svg
 from shyhurricane.graph.model import MAX_BYTES, Projection, identity, web_url
 from shyhurricane.graph.next_client import flight_assets, inline_flight, pages_chunk_path, pages_manifest_assets
@@ -49,14 +51,33 @@ def run_javascript(source: str, filename: str, mode=None, *, capture_id=None, ac
     image = unix_command_image()
     mode = library_analysis(mode)
     started = time.monotonic()
+    container_name = os.environ.get("_SHYHURRICANE_PARSE_CONTAINER")
+    diagnostics_path = os.environ.get("_SHYHURRICANE_PARSE_DIAGNOSTICS")
+    tmp_dir = os.path.dirname(diagnostics_path) if diagnostics_path else None
+
+    from pathlib import Path
+
+    project_root = Path(__file__).parent.parent.parent
+    analyzer_local = project_root / "src/docker/unix_command/graph-analysis"
+    mounts = []
+    if analyzer_local.exists():
+        mounts = ["-v", f"{analyzer_local.resolve()}:/opt/graph-analysis:ro"]
+
+    tmp = tempfile.NamedTemporaryFile(
+        dir=tmp_dir, prefix=f"{container_name or 'js'}-ir-", suffix=".json", mode="w+b", delete=False
+    )
     try:
-        result = subprocess.run(
+        if action != "prepare":
+            source_digest = hashlib.sha256(source.encode()).hexdigest()
+            tmp.write((json.dumps({"type": "metadata", "data": {"source_sha256": source_digest}}) + "\n").encode())
+        tmp.flush()
+        subprocess.run(
             [
                 "docker",
                 "run",
                 "--rm",
-                *(["--name", os.environ["_SHYHURRICANE_PARSE_CONTAINER"]]
-                  if "_SHYHURRICANE_PARSE_CONTAINER" in os.environ else []),
+                *(["--name", container_name] if container_name else []),
+                *mounts,
                 "--network=none",
                 "--memory=3g",
                 "--cpus=2",
@@ -66,31 +87,53 @@ def run_javascript(source: str, filename: str, mode=None, *, capture_id=None, ac
                 "--max-old-space-size=2048",
                 "/opt/graph-analysis/analyze.cjs",
             ],
-            input=json.dumps({"source": source, "filename": filename, "mode": mode, "action": action}),
-            text=True,
-            capture_output=True,
+            input=json.dumps({"source": source, "filename": filename, "mode": mode, "action": action}).encode("utf-8"),
+            stdout=tmp,
+            stderr=subprocess.PIPE,
             timeout=remaining_seconds(),
             check=True,
         )
-    except (OSError, subprocess.SubprocessError) as error:
-        logger.warning(
-            "JavaScript analyzer filename=%s image=%s mode=%s source_bytes=%s seconds=%.3f "
-            "capture=%s error=%s exit_status=%s timeout=%s stderr=%s",
-            filename.split("?", 1)[0].split("#", 1)[0], image, mode, len(source.encode("utf-8")),
-            time.monotonic() - started, capture_id, type(error).__name__,
-            error.returncode if isinstance(error, subprocess.CalledProcessError) else None,
-            error.timeout if isinstance(error, subprocess.TimeoutExpired) else None,
-            stderr_summary(error.stderr if isinstance(error, (subprocess.CalledProcessError,
-                                                               subprocess.TimeoutExpired)) else None, source),
+        output_bytes = tmp.tell()
+        tmp.close()
+        logger.info(
+            "Graph JavaScript stage capture=%s action=%s mode=%s source_bytes=%s output_bytes=%s seconds=%.3f",
+            capture_id,
+            action or "analyze",
+            mode,
+            len(source.encode()),
+            output_bytes,
+            time.monotonic() - started,
         )
+        if action == "prepare":
+            try:
+                with open(tmp.name, "r") as f:
+                    return json.load(f)
+            finally:
+                os.unlink(tmp.name)
+        return IRResult(tmp.name, unlink_on_close=True)
+    except Exception as error:
+        tmp.close()
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+        if isinstance(error, (OSError, subprocess.SubprocessError)):
+            logger.warning(
+                "JavaScript analyzer filename=%s image=%s mode=%s source_bytes=%s seconds=%.3f "
+                "capture=%s error=%s exit_status=%s timeout=%s stderr=%s",
+                filename.split("?", 1)[0].split("#", 1)[0],
+                image,
+                mode,
+                len(source.encode("utf-8")),
+                time.monotonic() - started,
+                capture_id,
+                type(error).__name__,
+                error.returncode if isinstance(error, subprocess.CalledProcessError) else None,
+                error.timeout if isinstance(error, subprocess.TimeoutExpired) else None,
+                stderr_summary(
+                    error.stderr if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) else None,
+                    source,
+                ),
+            )
         raise
-
-    logger.info(
-        "Graph JavaScript stage capture=%s action=%s mode=%s source_bytes=%s output_bytes=%s seconds=%.3f",
-        capture_id, action or "analyze", mode, len(source.encode()), len(result.stdout.encode()),
-        time.monotonic() - started,
-    )
-    return json.loads(result.stdout)
 
 
 def extract(
@@ -549,46 +592,49 @@ def extract(
         started = time.monotonic()
         logger.debug("Graph capture %s JavaScript analysis starting", event["id"])
         try:
-            analysis_keys.append(identity("js-ir", ANALYZER_VERSION, mode, filename, source))
+            analysis_key = identity("js-ir", ANALYZER_VERSION, mode, filename, source)
+            analysis_keys.append(analysis_key)
             result = (
-                artifacts.archive_analysis(
-                    identity("js-ir", ANALYZER_VERSION, mode, filename, source), lambda: runner(source, filename)
-                )
+                artifacts.archive_analysis(analysis_key, lambda: runner(source, filename))
                 if artifacts
                 else runner(source, filename)
             )
-            source_digest = hashlib.sha256(source.encode()).hexdigest()
-            result = {**result, "source_sha256": source_digest}
-            if "archive" in result:
-                result["archive"] = {**result["archive"], "source_sha256": source_digest}
-            contexts = []
-            if "html" in mime or is_svg(mime):
-                contexts.append({"url": graph.url, "base": base, "id": event["id"]})
-            elif document_contexts is not None:
-                contexts.extend(document_contexts)
-            elif artifacts:
-                documents, truncated = artifacts.consuming_documents(javascript_url_from_map(graph.url) or graph.url)
-                if truncated:
-                    graph.gaps.append("Consuming-document dependency budget reached")
-                for dependent in documents:
-                    captured = dependent["data"]
-                    headers = {key.lower(): value for key, value in captured.get("response_headers", {}).items()}
-                    if is_svg(headers.get("content-type", "")):
-                        contexts.append({"url": captured["url"], "id": dependent["id"], "base": captured["url"]})
-                    elif "html" in headers.get("content-type", ""):
-                        soup = BeautifulSoup(captured.get("response_body") or "", "html.parser")
-                        base_tag = soup.find("base", href=True)
-                        contexts.append(
-                            {
-                                "url": captured["url"],
-                                "id": dependent["id"],
-                                "base": web_url(base_tag["href"], captured["url"]) if base_tag else captured["url"],
-                            }
-                        )
-            if artifacts and record_discovery:
-                archive_ir(artifacts, event, graph.url, filename, result, contexts=contexts)
-            apply_javascript(graph, page, filename, result, reference, contexts)
-            graph.gaps.extend(result.get("gaps", []))
+            if isinstance(result, (dict, IRReader)) and "source_sha256" not in result:
+                result["source_sha256"] = hashlib.sha256(source.encode()).hexdigest()
+            if result.get("archive") is not None:
+                result.get("archive")["source_sha256"] = result.get("source_sha256")
+            try:
+                contexts = []
+                if "html" in mime or is_svg(mime):
+                    contexts.append({"url": graph.url, "base": base, "id": event["id"]})
+                elif document_contexts is not None:
+                    contexts.extend(document_contexts)
+                elif artifacts:
+                    documents, truncated = artifacts.consuming_documents(javascript_url_from_map(graph.url) or graph.url)
+                    if truncated:
+                        graph.gaps.append("Consuming-document dependency budget reached")
+                    for dependent in documents:
+                        captured = dependent["data"]
+                        headers = {key.lower(): value for key, value in captured.get("response_headers", {}).items()}
+                        if is_svg(headers.get("content-type", "")):
+                            contexts.append({"url": captured["url"], "id": dependent["id"], "base": captured["url"]})
+                        elif "html" in headers.get("content-type", ""):
+                            soup = BeautifulSoup(captured.get("response_body") or "", "html.parser")
+                            base_tag = soup.find("base", href=True)
+                            contexts.append(
+                                {
+                                    "url": captured["url"],
+                                    "id": dependent["id"],
+                                    "base": web_url(base_tag["href"], captured["url"]) if base_tag else captured["url"],
+                                }
+                            )
+                if artifacts and record_discovery:
+                    archive_ir(artifacts, event, graph.url, filename, result, contexts=contexts)
+                apply_javascript(graph, page, filename, result, reference, contexts)
+                graph.gaps.extend(result.get("gaps", []))
+            finally:
+                if hasattr(result, "close"):
+                    result.close()
             logger.info(
                 "Graph capture %s JavaScript analysis finished nodes=%s edges=%s seconds=%.3f",
                 event["id"],
@@ -684,6 +730,10 @@ def _apply_javascript(graph, page, filename, result, reference, contexts):
     origins = {f"{urlsplit(context['base']).scheme}://{urlsplit(context['base']).netloc}" for context in contexts}
     containments = []
     for item in result.get("nodes", []):
+        if len(graph.nodes) >= graph.node_limit:
+            if "Capture entity budget reached" not in graph.gaps:
+                graph.gaps.append("Capture entity budget reached")
+            break
         import_url = item.get("import_url")
         if import_url:
             if recovered and import_url.startswith("."):
@@ -707,13 +757,16 @@ def _apply_javascript(graph, page, filename, result, reference, contexts):
             if item.get("kind") == "storage"
             else identity(graph.event["id"], filename, item["id"])
         )
-        symbols[item["id"]] = graph.node(
+        node_id = graph.node(
             item.get("kind", "symbol"),
             node_key,
             name=item.get("name", ""),
             role=item.get("role", ""),
-            persistent_storage=(item.get("kind") == "storage" and len(origins) == 1
-                                and item.get("name", "").startswith("localStorage:")),
+            persistent_storage=(
+                item.get("kind") == "storage"
+                and len(origins) == 1
+                and item.get("name", "").startswith("localStorage:")
+            ),
             source_path=filename,
             source_sha256=result.get("source_sha256"),
             location=item.get("location", ""),
@@ -734,18 +787,24 @@ def _apply_javascript(graph, page, filename, result, reference, contexts):
             context_urls=[context["url"] for context in contexts],
             capture_id=None if item.get("kind") == "storage" else graph.event["id"],
         )
-        containments.append(item)
-        if analysis["mode"] != "summary":
-            graph.fact(
-                page,
-                symbols[item["id"]],
-                "CONTAINS",
-                "js.symbol",
-                location=f"{filename}:{item.get('location', '')}",
-                snippet=item.get("snippet", ""),
-            )
+        if node_id in graph.nodes:
+            symbols[item["id"]] = node_id
+            containments.append(item)
+            if analysis["mode"] != "summary":
+                graph.fact(
+                    page,
+                    node_id,
+                    "CONTAINS",
+                    "js.symbol",
+                    location=f"{filename}:{item.get('location', '')}",
+                    snippet=item.get("snippet", ""),
+                )
     for edge in result.get("edges", []):
         if edge["source"] in symbols and edge["target"] in symbols:
+            if len(graph.edges) >= graph.edge_limit:
+                if "Capture relationship budget reached" not in graph.gaps:
+                    graph.gaps.append("Capture relationship budget reached")
+                break
             graph.fact(
                 symbols[edge["source"]],
                 symbols[edge["target"]],
