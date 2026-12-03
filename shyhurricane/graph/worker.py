@@ -2,6 +2,7 @@
 
 import logging
 import multiprocessing
+import os
 
 from shyhurricane.graph.artifacts import ArtifactStore
 from shyhurricane.graph.database import GraphStore
@@ -75,6 +76,6 @@ def graph_worker(db, location, health_state, stop_event, open_world):
 
 def start_graph_worker(db, location, health_state, stop_event, open_world):
     process = multiprocessing.Process(target=graph_worker, args=(db, location, health_state, stop_event, open_world))
-    process._shyhurricane_monitor_process_group = True
+    process._shyhurricane_monitor_process_group = hasattr(os, "setsid")
     process.start()
     return process

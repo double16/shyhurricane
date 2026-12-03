@@ -1,36 +1,23 @@
 """Managed Neo4j lifecycle and graph publication."""
 
-import hashlib
 import logging
 import math
 import os
 import re
 import threading
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from neo4j import GraphDatabase, Query, unit_of_work
 
-from shyhurricane.db import (
-    _find_available_port,
-    _inspect_container,
-    _is_running,
-    _run,
-    managed_endpoint,
-    managed_network,
-    validate_network,
-    wait_host_listener,
-)
 from shyhurricane.graph.budget import current_budget
 from shyhurricane.graph.config import graph_timeouts
 from shyhurricane.graph.statistics import summarize_captures
 
 logger = logging.getLogger(__name__)
-IMAGE = "neo4j:2026.09.0-community"
 
 
 def memory_environment() -> list[str]:
-    """Validate deployment memory sizes before launching a managed container."""
+    """Validate deployment memory sizes before launching a managed server."""
     heap = os.environ.get("NEO4J_HEAP_SIZE", "1g")
     pagecache = os.environ.get("NEO4J_PAGECACHE_SIZE", "1g")
     transaction = os.environ.get("NEO4J_TRANSACTION_MEMORY_LIMIT", "")
@@ -72,69 +59,7 @@ def resolve_uri(location: str) -> str:
             raise ValueError("NEO4J URI must identify the server, without a database path or query")
         parsed.port
         return location
-    storage = Path(location).expanduser().resolve()
-    storage.mkdir(parents=True, exist_ok=True)
-    name = "neo4j-shyhurricane-" + hashlib.sha256(str(storage).encode()).hexdigest()[:12]
-    mode = managed_network()
-    info = _inspect_container(name)
-    if info is not None:
-        validate_network(info, mode)
-    environment = memory_environment()
-    if info is None:
-        port = _find_available_port("127.0.0.1")
-        network_args = ["-p", f"127.0.0.1:{port}:7687"]
-        if mode == "host":
-            network_args = ["--network", "host"]
-            environment.extend([
-                "NEO4J_server_default__listen__address=127.0.0.1",
-                f"NEO4J_server_bolt_listen__address=127.0.0.1:{port}",
-                f"NEO4J_server_bolt_advertised__address=127.0.0.1:{port}",
-                "NEO4J_server_http_enabled=false",
-                "NEO4J_server_https_enabled=false",
-            ])
-        password = os.environ.get("NEO4J_PASSWORD")
-        auth = f"neo4j/{password}" if password else "none"
-        _run(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--name",
-                name,
-                *network_args,
-                "-v",
-                f"{storage}:/data:rw",
-                "-v",
-                f"{storage}/logs:/logs:rw",
-                "-e",
-                f"NEO4J_AUTH={auth}",
-                *[part for value in environment for part in ("-e", value)],
-                IMAGE,
-            ]
-        )
-        info = _inspect_container(name)
-    elif not _is_running(info):
-        _run(["docker", "start", name])
-        info = _inspect_container(name)
-    if not info:
-        raise RuntimeError("Cannot inspect managed Neo4j container")
-    mounts = info.get("Mounts", [])
-    if not any(item.get("Destination") == "/data" and item.get("Source") == str(storage) for item in mounts):
-        raise RuntimeError("Managed Neo4j storage mount does not match configured directory")
-    current_environment = info.get("Config", {}).get("Env", [])
-    current_memory = dict(value.split("=", 1) for value in current_environment if "=" in value)
-    desired_memory = dict(value.split("=", 1) for value in environment)
-    desired_memory.setdefault("NEO4J_dbms_memory_transaction_total_max", "")
-    if any(current_memory.get(key, "").lower() != value.lower() for key, value in desired_memory.items()):
-        logger.warning(
-            "Managed Neo4j container %s has different memory settings; stop the server and recreate "
-            "that container with the existing storage mounts to apply NEO4J memory overrides",
-            name,
-        )
-    host, port = managed_endpoint(info, "7687/tcp", "NEO4J_server_bolt_listen__address")
-    if mode == "host":
-        wait_host_listener(name, host, port)
-    return f"bolt://{host}:{port}"
+    raise ValueError("Neo4j requires a Bolt endpoint from NEO4J or the native supervisor")
 
 
 class GraphStore:

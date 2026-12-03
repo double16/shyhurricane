@@ -13,7 +13,7 @@ from shyhurricane.mcp_server import mcp_instance
 from shyhurricane.utils import filter_hosts_and_addresses
 
 Target = Annotated[str, Field(description="Host, domain, IP, host:port, or HTTP(S) URL prefix to assess.")]
-Mode = Annotated[str, Field(description="analysis (default): captured evidence; active: scoped live testing too.")]
+Mode = Annotated[str, Field(description="analysis (default): captured evidence; active: scoped live resource discovery too.")]
 VulnerabilityType = Annotated[str, Field(description="Vulnerability class or classes to investigate.")]
 
 COMMON_WORKFLOW = """

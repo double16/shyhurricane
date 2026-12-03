@@ -17,14 +17,15 @@ def resolve(artifacts, value):
                 raise ValueError("Invalid analysis edge range")
             edges = value.get("edges", [])[offset:offset + count]
             ids = {edge[side] for edge in edges for side in ("source", "target")}
-            nodes = {node["id"]: node for node in value.get("nodes", [])}
+            nodes = {node["id"]: node for node in value.get("nodes", []) if node["id"] in ids}
             value = {**value, "nodes": [nodes[key] for key in sorted(ids) if key in nodes],
                      "edges": edges, "references": [], "analysis": {"mode": "full"}}
         if "node_ids" in layer:
             selected = layer["node_ids"]
             if not isinstance(selected, list) or len(selected) > 2000:
                 raise ValueError("Invalid analysis node selection")
-            nodes = {node["id"]: node for node in value.get("nodes", [])}
+            ids = set(selected)
+            nodes = {node["id"]: node for node in value.get("nodes", []) if node["id"] in ids}
             value = {**value, "nodes": [nodes[key] for key in selected if key in nodes],
                      "edges": [], "references": [], "analysis": {"mode": "full"}}
         if "filename" in layer:

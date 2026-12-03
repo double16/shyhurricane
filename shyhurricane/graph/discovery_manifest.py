@@ -178,69 +178,66 @@ def _archive_ir(artifacts, event, url, filename, result, *, contexts=()):
                     artifacts.manifest.dependency(event["id"], destination, "LOADS")
 
     cursor.run(1, raw.get("references", []), write_references, batch_size=1)
-    # Detail shards share logical node identities. Cross-shard edges retain both endpoints.
-    nodes = {node["id"]: node for node in raw.get("nodes", [])}
-    edges = raw.get("edges", [])
+    from shyhurricane.graph.ir_index import index_ir
 
-    def write_edges(offsets):
-        for offset in offsets:
-            shard = {
-                "filename": filename,
-                "ir_artifact": path,
-                "edge_offset": offset,
-                "edge_limit": 2000,
-                "contexts": list(contexts) if len(contexts) <= 100 else [],
-                "requires_context_shards": len(contexts) > 100,
-            }
-            shard_path = artifacts.write(identity("detail-shard", filename, shard), shard)
-            source_path = f"{filename}#flow-shard={offset // 2000}"
-            child = artifacts.manifest.unit(
+    with index_ir(raw) as (edge_count, isolated):
+        def write_edges(offsets):
+            for offset in offsets:
+                shard = {
+                    "filename": filename,
+                    "ir_artifact": path,
+                    "edge_offset": offset,
+                    "edge_limit": 2000,
+                    "contexts": list(contexts) if len(contexts) <= 100 else [],
+                    "requires_context_shards": len(contexts) > 100,
+                }
+                shard_path = artifacts.write(identity("detail-shard", filename, shard), shard)
+                source_path = f"{filename}#flow-shard={offset // 2000}"
+                child = artifacts.manifest.unit(
+                    event["id"],
+                    source_path,
+                    discovery="complete",
+                    flow="partial" if partial else "complete",
+                    artifact=shard_path,
+                )
+                artifacts.manifest.parent(child, unit)
+                context_shards(artifacts, event, source_path, shard_path, contexts)
+
+        cursor.run(2, range(0, edge_count, 2000), write_edges, batch_size=1)
+
+        def write_isolated(offsets):
+            for offset in offsets:
+                shard = {
+                    "filename": filename,
+                    "ir_artifact": path,
+                    "node_ids": isolated[offset : offset + 2000],
+                    "contexts": list(contexts) if len(contexts) <= 100 else [],
+                    "requires_context_shards": len(contexts) > 100,
+                }
+                shard_path = artifacts.write(identity("detail-shard", filename, shard), shard)
+                source_path = f"{filename}#node-shard={offset // 2000}"
+                child = artifacts.manifest.unit(
+                    event["id"],
+                    source_path,
+                    discovery="complete",
+                    flow="partial" if partial else "complete",
+                    artifact=shard_path,
+                )
+                artifacts.manifest.parent(child, unit)
+                context_shards(artifacts, event, source_path, shard_path, contexts)
+
+        cursor.run(3, range(0, len(isolated), 2000), write_isolated, batch_size=1)
+        with artifacts.manifest.batch(atomic=True):
+            artifacts.manifest.unit(
                 event["id"],
-                source_path,
-                discovery="complete",
-                flow="partial" if partial else "complete",
-                artifact=shard_path,
+                filename,
+                discovery="partial" if parse_failed else "complete",
+                flow="partial" if parse_failed or partial else "complete",
+                artifact=path,
+                error="; ".join(gaps),
             )
-            artifacts.manifest.parent(child, unit)
-            context_shards(artifacts, event, source_path, shard_path, contexts)
-
-    cursor.run(2, range(0, len(edges), 2000), write_edges, batch_size=1)
-    covered = {edge[side] for edge in edges for side in ("source", "target")}
-    isolated = sorted(set(nodes) - covered)
-
-    def write_isolated(offsets):
-        for offset in offsets:
-            shard = {
-                "filename": filename,
-                "ir_artifact": path,
-                "node_ids": isolated[offset : offset + 2000],
-                "contexts": list(contexts) if len(contexts) <= 100 else [],
-                "requires_context_shards": len(contexts) > 100,
-            }
-            shard_path = artifacts.write(identity("detail-shard", filename, shard), shard)
-            source_path = f"{filename}#node-shard={offset // 2000}"
-            child = artifacts.manifest.unit(
-                event["id"],
-                source_path,
-                discovery="complete",
-                flow="partial" if partial else "complete",
-                artifact=shard_path,
-            )
-            artifacts.manifest.parent(child, unit)
-            context_shards(artifacts, event, source_path, shard_path, contexts)
-
-    cursor.run(3, range(0, len(isolated), 2000), write_isolated, batch_size=1)
-    with artifacts.manifest.batch(atomic=True):
-        artifacts.manifest.unit(
-            event["id"],
-            filename,
-            discovery="partial" if parse_failed else "complete",
-            flow="partial" if parse_failed or partial else "complete",
-            artifact=path,
-            error="; ".join(gaps),
-        )
-        cursor.finish()
-    return unit
+            cursor.finish()
+        return unit
 
 
 def context_shards(artifacts, event, source_path, shard_path, contexts):

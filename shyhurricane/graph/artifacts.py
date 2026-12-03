@@ -1,7 +1,6 @@
 """Persistent captures, shared transformations, and late-arriving reference reconciliation."""
 
 import base64
-import fcntl
 import hashlib
 import json
 import logging
@@ -11,6 +10,8 @@ import sqlite3
 import time
 from contextlib import contextmanager, nullcontext
 from urllib.parse import unquote
+
+import portalocker
 
 from shyhurricane.data_paths import persistent_queue_path
 from shyhurricane.graph.batch_timing import Connection
@@ -119,11 +120,11 @@ class ArtifactStore:
     def lock(self, key: str):
         bucket = int(identity(key)[:8], 16) % 64
         with (self.root / f"artifact-lock-{bucket}").open("a") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            portalocker.lock(stream, portalocker.LOCK_EX)
             try:
                 yield
             finally:
-                fcntl.flock(stream, fcntl.LOCK_UN)
+                portalocker.unlock(stream)
 
     def write(self, key: str, value):
         with nullcontext() if self.connection.in_transaction else self.connection:
@@ -141,8 +142,13 @@ class ArtifactStore:
                                             (time.time(), reference))
                 return value
             value = factory()
-            with self.connection:
-                self.blobs.put(reference, value, cache=True)
+            try:
+                with self.connection:
+                    self.blobs.put(reference, value, cache=True)
+            except BaseException:
+                if hasattr(value, "close"):
+                    value.close()
+                raise
             return value
 
     def archive_analysis(self, key, factory):
@@ -153,9 +159,14 @@ class ArtifactStore:
         if row:
             return self.read(row[0])
         value = self.cached(key, factory)
-        with self.connection:
-            ref = self.write(key, value)
-            self.connection.execute("INSERT OR IGNORE INTO graph_archive_inputs VALUES (?,?)", (key, ref))
+        try:
+            with self.connection:
+                ref = self.write(key, value)
+                self.connection.execute("INSERT OR IGNORE INTO graph_archive_inputs VALUES (?,?)", (key, ref))
+        except BaseException:
+            if hasattr(value, "close"):
+                value.close()
+            raise
         return value
 
     def release_archive_analysis(self, key):

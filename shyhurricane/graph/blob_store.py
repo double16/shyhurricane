@@ -92,6 +92,10 @@ class BlobStore:
                     bodies[field] = self.put("capture-body", body)
                     event["data"][field] = None
             value = {"event": event, "bodies": bodies}
+        from shyhurricane.graph.ir import IRReader
+
+        if isinstance(value, IRReader):
+            value = value.persist(self)
         references = set()
 
         def visit(item):
@@ -180,6 +184,9 @@ class BlobStore:
         label(artifact_id="a:" + row[0])
         with phase("payload_json"):
             value = json.loads(raw)
+        from shyhurricane.graph.ir import open_ir
+
+        value = open_ir(value, self.read)
         if row[1] == "capture":
             event = value["event"]
             remaining = limit - len(raw)

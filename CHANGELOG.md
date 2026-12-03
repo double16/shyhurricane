@@ -6,7 +6,7 @@
 
 - Fetch explicitly declared Next.js chunks through background ingestion when open-world access is enabled.
 - Show the data directory beneath the dashboard configuration header, abbreviating the home directory as `~`.
-- Add managed database host networking and automatic fallback for disabled Docker bridges.
+- Run managed Neo4j and Qdrant as native processes on macOS, Linux, and Windows.
 - Show assessment title, aggregate health dot, and work status in interactive iTerm2 tabs.
 - Ingest Burp issues XML as findings and index complete evidence exchanges.
 - Accept optional structured finding metadata across HTTP, MCP, Opengrep, and Nuclei, expose stable
@@ -58,6 +58,8 @@
 
 ### Fixes
 
+- Update managed qdrant from 1.20.2 to 1.20.3.
+- Update managed neo4j from 2026.10.0 to 2026.10.2.
 - Validate query expansion as structured JSON and load static patterns from editable YAML assets.
 - Validate model-generated JSON against task schemas and bound output generation, with cached
   compatibility fallback for providers that reject structured outputs.

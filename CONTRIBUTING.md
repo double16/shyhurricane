@@ -85,7 +85,7 @@ for JVM native overhead; the transaction budget is separate from the container l
 docker run -d --name graph-publication-tests --memory=2g -p 127.0.0.1:17687:7687 \
   -e NEO4J_AUTH=none -e NEO4J_server_memory_heap_initial__size=512m \
   -e NEO4J_server_memory_heap_max__size=512m -e NEO4J_server_memory_pagecache_size=128m \
-  -e NEO4J_dbms_memory_transaction_total_max=128m neo4j:2026.09.0-community
+  -e NEO4J_dbms_memory_transaction_total_max=128m neo4j:2026.10.0-community
 ```
 
 Wait for the container's startup log to report `Started`, run the integration tests above, then
@@ -113,8 +113,9 @@ only when the environment prohibits loopback socket binding.
 - End-to-end data/taint flow
   “Where does user input from /signup end up being eval’ed?” (requires following variables across multiple
   functions/files.)
-- Multi-stage exploit chains
-  “Show how weak JWT signing + debug endpoint + S3 creds lead to RCE.” Needs many code/docs sections linked.
+- Potential vulnerability chains
+  “Which captured evidence links weak JWT signing, a debug endpoint, and exposed credentials?”
+  Needs many code/docs sections linked; inferred links remain unverified.
 - Protocol / state-machine reasoning
   “How does the OAuth handshake proceed across frontend JS, backend handlers, and config?” The steps are scattered.
 - Config + code coupling

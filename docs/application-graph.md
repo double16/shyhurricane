@@ -750,9 +750,8 @@ Rebuilding also populates missing count summaries. Startup never rebuilds or cou
 
 ## Neo4j operation and storage
 
-Neo4j is required. Source runs create, start, or reuse a managed container, binding Bolt to an
-available loopback port and mounting the configured host directory at `/data`, with persistent logs.
-The default directory is `<data-dir>/graph`. Shutdown retains the container and data.
+Neo4j is required. Source runs launch a native process on a loopback Bolt port. The installation,
+configuration, logs, and persistent store are placed under `<data-dir>/databases/neo4j`.
 Both Compose configurations supply a private `graph` service with `neo4j-data` and `neo4j-logs`
 volumes. No graph ports are published by Compose. Managed private deployments use the same
 unauthenticated connection model as Qdrant; external servers can use credentials.
@@ -761,12 +760,12 @@ unauthenticated connection model as Qdrant; external servers can use credentials
 |----------------------|---------|-------------|
 | `GRAPH_LIBRARY_ANALYSIS` | `summary` | `summary` compresses scripts exceeding 2,000 generated nodes or 4,000 edges; `full` materializes more detail. Both preserve the same discovery inventory and archive complete IR on successful parsing |
 | `GRAPH_ARTIFACT_CACHE_MAX_BYTES` | `268435456` | Non-negative compressed-content budget for recomputable graph caches per assessment; `0` disables cache retention. Evidence and active work are excluded; bounded maintenance reclaims excess asynchronously |
-| `NEO4J` | Unset; `bolt://graph:7687` in Compose | External Bolt/Neo4j server URI; managed local storage uses `<data-dir>/graph` |
+| `NEO4J` | Unset; `bolt://graph:7687` in Compose | External Bolt/Neo4j server URI; managed local storage uses `<data-dir>/databases/neo4j` |
 | `NEO4J_USERNAME` | `neo4j` | Username when `NEO4J_PASSWORD` is supplied |
-| `NEO4J_PASSWORD` | Unset | Password for authenticated connections; also initializes authentication on a newly created managed container |
-| `NEO4J_HEAP_SIZE` | `1g` | Initial and maximum JVM heap for newly created managed containers and the Compose graph service |
-| `NEO4J_PAGECACHE_SIZE` | `1g` | Neo4j page-cache allocation for managed containers and the Compose graph service |
-| `NEO4J_TRANSACTION_MEMORY_LIMIT` | Unset; Neo4j defaults to 70% of maximum heap | Optional combined transaction-memory budget for managed containers and the Compose graph service; must not exceed heap size |
+| `NEO4J_PASSWORD` | Unset | Password for authenticated connections; also initializes authentication on a newly created managed server |
+| `NEO4J_HEAP_SIZE` | `1g` | Initial and maximum JVM heap for newly created managed servers and the Compose graph service |
+| `NEO4J_PAGECACHE_SIZE` | `1g` | Neo4j page-cache allocation for managed processes and the Compose graph service |
+| `NEO4J_TRANSACTION_MEMORY_LIMIT` | Unset; Neo4j defaults to 70% of maximum heap | Optional combined transaction-memory budget for managed processes and the Compose graph service; must not exceed heap size |
 | `NEO4J_READ_TIMEOUT_SECONDS` | `30` | Ordinary graph reads, including evidence, traversal, hydration, and dependency queries |
 | `NEO4J_CONTROL_TIMEOUT_SECONDS` | `30` | Publication begin, activation, and abandonment transactions |
 | `NEO4J_WRITE_TIMEOUT_SECONDS` | `180` | Publication payload batch transactions |
@@ -809,18 +808,8 @@ Set the memory variables in `.env` for Compose and recreate only the graph servi
 docker compose up -d --force-recreate graph
 ```
 
-Existing managed containers are reused without changing their memory settings. Startup warns when
-their settings differ. To apply overrides, stop ShyHurricane, identify its exact managed container
-name in the warning, then remove that container without removing its bind-mounted data directory:
-
-```shell
-docker stop <managed-container-name>
-docker rm <managed-container-name>
-NEO4J_HEAP_SIZE=1g uv run python mcp_service.py
-```
-
-The next startup recreates the container using the existing data and log mounts. No graph backfill
-is required. Do not remove the graph directory or Compose volumes when applying memory settings.
+For native Neo4j, set the memory variables and restart ShyHurricane. Its persistent graph
+store is reused on restart.
 After upgrading, already queued captures retry through bounded publication; captures explicitly
 failed for an exhausted single-record budget require resubmission or a new reanalysis request.
 

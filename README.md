@@ -2,7 +2,9 @@
 
 <img src="shyhurricane/assets/shyhurricane.png" alt="Hurricane picking padlock logo" width="150" style="float: left; margin-right:10px;" />
 
-ShyHurricane is an MCP server to assist AI in security assessments of web applications using RAG and application graph analysis.
+ShyHurricane is an MCP server for AI-assisted vulnerability discovery in web applications using RAG
+and application graph analysis. It analyzes captured evidence and supports resource discovery;
+it performs no exploits or active vulnerability verification.
 
 Web application resources are stored in a vector database. Raw content may be retrieved by filters or embeddings. Relationships
 are mapped in a graph database for flow analysis. JavaScript is deobfuscated, reversed from source maps, graphed and
@@ -40,7 +42,7 @@ MCP clients can discover these reusable workflows with `prompts/list` and render
 | Argument             | Required                       | Meaning                                                                                                     |
 |----------------------|--------------------------------|-------------------------------------------------------------------------------------------------------------|
 | `target`             | Yes, all prompts               | Host, domain, IP, netloc such as `app.example.com:8443`, or HTTP(S) URL prefix                              |
-| `mode`               | No                             | `analysis` (default) uses captured evidence; `active` also guides scoped live reconnaissance and validation |
+| `mode`               | No                             | `analysis` (default) uses captured evidence; `active` also guides scoped live resource discovery and evidence capture |
 | `vulnerability_type` | Yes, `hunt_vulnerability` only | Free-text vulnerability class or classes to investigate                                                     |
 
 Use bracketed IPv6 targets, such as `[2001:db8::1]:8443`. Hostname scopes include subdomains;
@@ -54,7 +56,7 @@ For example, send `prompts/get` with these parameters:
 {"name":"hunt_vulnerability","arguments":{"target":"app.example.com:8443","vulnerability_type":"IDOR"}}
 ```
 
-For graph-assisted chain analysis with scoped live testing guidance:
+For graph-assisted chain analysis with scoped live resource discovery:
 
 ```json
 {"name":"find_vulnerability_chains","arguments":{"target":"example.com","mode":"active"}}
@@ -62,7 +64,8 @@ For graph-assisted chain analysis with scoped live testing guidance:
 
 Workflows begin with existing findings and indexed evidence. Analysis mode declines scan confirmations
 and makes no target requests. Active mode respects existing confirmations and authorization, uses
-available open-world tools, and describes manual checks where those tools cannot perform validation.
+available open-world tools for resource discovery and evidence capture, and does not perform exploits
+or actively verify vulnerabilities. Any suggested verification steps are for separate assessor review.
 Prompts remain available with `OPEN_WORLD=false`; active workflows then continue indexed analysis
 and report the limitation. Low-power workflows use predicate-only retrieval and captured content.
 
@@ -544,20 +547,11 @@ nuclei -proxy http://127.0.0.1:8010 -target https://example.com -j | curl http:/
 If a URL or domain isn't indexed, the 404 page will include links to URLs that have been indexed. A tool that spiders
 links may use this to find the indexed content.
 
-### Managed database networking
+### Managed databases
 
-Managed Qdrant and Neo4j prefer Docker's default bridge. If that bridge is absent or explicitly
-disabled, local native Linux Docker Engine installations automatically use host networking.
-Select a mode explicitly with:
-
-```shell
-uv run python3 mcp_service.py --data-dir ~/Data --managed-database-network host
-```
-
-The same option is available on graph maintenance commands. Host mode uses dynamically selected
-loopback listeners. Compose and external database endpoints retain their existing networking.
-Stop the service and recreate its managed database containers, preserving their storage directories,
-when changing network modes. See [configuration](docs/configuration.md) for the environment setting.
+Host launches run Neo4j and Qdrant as native processes with installations, configuration, and persistent stores
+under `--data-dir`. Set `NEO4J` or `QDRANT` to use an existing server for either database.
+See [native database setup](docs/neo4j-standalone.md) for platform support and requirements.
 
 Document embedding chunks are capped at 2,048 tokens, including special tokens, across
 providers. Smaller collection limits still apply. Tokenizer assets for the configured

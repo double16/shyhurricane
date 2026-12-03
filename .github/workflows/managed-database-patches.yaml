@@ -1,0 +1,126 @@
+name: Managed database patches
+
+on:
+  schedule:
+    - cron: '23 6 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-database-patches
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [neo4j, qdrant]
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      DATABASE: ${{ matrix.database }}
+      BASE: ${{ github.event.repository.default_branch }}
+      MANIFEST: shyhurricane/managed_database_releases.json
+      UV_CACHE_DIR: ${{ github.workspace }}/.uv-cache
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Discover and prepare patch
+        id: patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp "$MANIFEST" "$RUNNER_TEMP/previous-release.json"
+          python scripts/update_managed_databases.py --latest-patch "$DATABASE" > "$RUNNER_TEMP/update.json"
+          version=$(jq -r --arg db "$DATABASE" '.[$db].version // empty' "$RUNNER_TEMP/update.json")
+          if [[ -z "$version" ]]; then
+            echo "No newer $DATABASE patch in the pinned series." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="automation/managed-db/$DATABASE-$version"
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --state all --head "$branch" --base "$BASE" --json url --jq '.[0].url // empty')
+          if [[ -n "$existing" ]]; then
+            echo "$DATABASE $version already has a pull request at $existing." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        if: steps.patch.outputs.version != ''
+
+      - uses: actions/setup-java@v5
+        if: steps.patch.outputs.version != '' && matrix.database == 'neo4j'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Verify persisted data survives upgrade
+        if: steps.patch.outputs.version != ''
+        run: |
+          set -euo pipefail
+          uv sync --locked
+          data_dir=$(mktemp -d)
+          cp "$MANIFEST" "$RUNNER_TEMP/candidate-release.json"
+          trap 'cp "$RUNNER_TEMP/candidate-release.json" "$MANIFEST"' EXIT
+          cp "$RUNNER_TEMP/previous-release.json" "$MANIFEST"
+          uv run --no-sync python .github/scripts/smoke-managed-database.py "$DATABASE" "$data_dir" --seed
+          cp "$RUNNER_TEMP/candidate-release.json" "$MANIFEST"
+          uv run --no-sync python .github/scripts/smoke-managed-database.py "$DATABASE" "$data_dir"
+          echo "$DATABASE passed the Linux x86-64 native persistence upgrade smoke test." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish draft pull request
+        if: steps.patch.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.patch.outputs.branch }}
+          VERSION: ${{ steps.patch.outputs.version }}
+        run: |
+          set -euo pipefail
+          previous=$(jq -r --arg db "$DATABASE" '.[$db].previous' "$RUNNER_TEMP/update.json")
+          notes=$(jq -r --arg db "$DATABASE" '.[$db].notes' "$RUNNER_TEMP/update.json")
+          DATABASE="$DATABASE" PREVIOUS="$previous" VERSION="$VERSION" python -c '
+          import os
+          from pathlib import Path
+          path = Path("CHANGELOG.md")
+          text = path.read_text()
+          line = "- Update managed {DATABASE} from {PREVIOUS} to {VERSION}.".format_map(os.environ)
+          path.write_text(text.replace("### Fixes\n", "### Fixes\n\n" + line + "\n", 1))
+          '
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "$MANIFEST" CHANGELOG.md
+          git commit -m "Update managed $DATABASE to $VERSION"
+          gh auth setup-git
+          existing=$(git ls-remote --heads origin "refs/heads/$BRANCH")
+          if [[ -z "$existing" ]]; then
+            git push origin "HEAD:refs/heads/$BRANCH"
+          else
+            git fetch origin "refs/heads/$BRANCH"
+            if ! git diff --quiet FETCH_HEAD HEAD; then
+              echo "::error::Existing branch $BRANCH differs from the proposed update."
+              exit 1
+            fi
+          fi
+          {
+            echo "Update the managed $DATABASE release from $previous to $VERSION."
+            echo
+            echo "[Upstream release notes]($notes)"
+            echo
+            echo "Validated persistent reads across the version upgrade on Linux x86-64."
+          } > "$RUNNER_TEMP/pr-body.md"
+          gh pr create --repo "$GITHUB_REPOSITORY" --draft --base "$BASE" --head "$BRANCH" \
+            --title "Update managed $DATABASE to $VERSION" --body-file "$RUNNER_TEMP/pr-body.md"

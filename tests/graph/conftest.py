@@ -46,10 +46,24 @@ def javascript_runner():
 
     def run(source, filename):
         result = subprocess.run(
-            ["node", str(analyzer)], input=json.dumps({"source": source, "filename": filename}),
-            text=True, capture_output=True, check=True, timeout=15,
+            ["node", str(analyzer)],
+            input=json.dumps({"source": source, "filename": filename}),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=15,
         )
-        return json.loads(result.stdout)
+        data = {}
+        for line in result.stdout.strip().split("\n"):
+            item = json.loads(line)
+            kind = item["type"]
+            destination = data.setdefault("archive", {}) if kind.startswith("archive_") else data
+            kind = kind.removeprefix("archive_")
+            if kind == "metadata":
+                destination.update(item["data"])
+            elif kind != "end":
+                destination.setdefault(kind, []).append(item["data"])
+        return data
 
     return run
 

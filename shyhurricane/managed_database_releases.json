@@ -1,0 +1,19 @@
+{
+  "neo4j": {
+    "sha256": {
+      "unix.tar.gz": "fcbccee832175fd8b873ca7d8228dbde4cb5cce43f9053833cc7517dc4dd6f31",
+      "windows.zip": "f12f4b32e3db816faae8e833e2d53a7f23393b286e3170c8ee5cfab6893d1d9c"
+    },
+    "version": "2026.10.2"
+  },
+  "qdrant": {
+    "sha256": {
+      "aarch64-apple-darwin.tar.gz": "aa68b0cfeb32a042b12af06de72f30c550e3407c851156693b0edd64b9db9729",
+      "aarch64-unknown-linux-musl.tar.gz": "d6e2c5b7f2bd4a35a9aca8ca810bb22cae4a1eee4038cb92b458cac346c4bf41",
+      "x86_64-apple-darwin.tar.gz": "e8d1f84d8791e5e08b5920a1a968924dda3add6d3391ed84b22e905197faad73",
+      "x86_64-pc-windows-msvc.zip": "209ccb4f18e78d3b04f8b180658a6b9977261f4745a0f2bafc1425fe400c99b5",
+      "x86_64-unknown-linux-musl.tar.gz": "3d0dc4b50492afa37fb4657a605211e86c8e4c9ba53f31161f72ed5c60fc24a2"
+    },
+    "version": "1.20.3"
+  }
+}

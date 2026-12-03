@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -17,6 +18,7 @@ from uuid import uuid4
 import psutil
 
 from shyhurricane.graph.archive_checkpoint import ArchivePending
+from shyhurricane.graph.model import restore_projection
 from shyhurricane.graph.parser_diagnostics import stage as parser_stage
 
 logger = logging.getLogger(__name__)
@@ -27,8 +29,6 @@ MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 
 
 def parse(event, artifacts, *, document_contexts=None, open_world=False, **extract_options):
-    from shyhurricane.graph.model import restore_projection
-
     name = "shyhurricane-parse-" + uuid4().hex
     marker = None
     if artifacts.reference_epoch == 0:
@@ -42,7 +42,9 @@ def parse(event, artifacts, *, document_contexts=None, open_world=False, **extra
         )
     temporary_root = artifacts.root / "parser-tmp"
     temporary_root.mkdir(mode=0o700, exist_ok=True)
-    output = temporary_root / f"{name}.json"
+    invocation = temporary_root / name
+    invocation.mkdir(mode=0o700)
+    output = invocation / f"{name}.json"
     request = {
         "event": event,
         "root": str(artifacts.root),
@@ -68,12 +70,13 @@ def parse(event, artifacts, *, document_contexts=None, open_world=False, **extra
             process = subprocess.Popen(
                 [sys.executable, "-m", "shyhurricane.graph.parser_worker"],
                 stdin=source,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=None,
+                stderr=None,
                 env=environment,
-                start_new_session=True,
+                start_new_session=os.name != "nt",
             )
         except OSError:
+            shutil.rmtree(invocation)
             if marker:
                 artifacts.delete(marker)
             logger.warning("Graph parser launch failed capture=%s epoch=%s", event["id"], artifacts.reference_epoch)
@@ -92,21 +95,32 @@ def parse(event, artifacts, *, document_contexts=None, open_world=False, **extra
                 raise ValueError("Graph parser failed; retained source remains available")
             if output.stat().st_size > MAX_OUTPUT_BYTES:
                 raise TimeoutError("Graph parser output budget reached; expand a smaller analysis unit")
-            result = json.loads(output.read_text())
+            result = {"nodes": {}, "edges": {}, "evidence": {}}
+            with output.open("r") as f:
+                for line in f:
+                    item = json.loads(line)
+                    if item["type"] == "metadata":
+                        result.update(item["data"])
+                    elif item["type"] in {"nodes", "edges", "evidence"}:
+                        result.setdefault(item["type"], {})[item["key"]] = item["data"]
+                    elif item["type"] == "error":
+                        result = item["data"]
             if result.get("archive_pending"):
                 raise ArchivePending()
             if "error" in result:
                 detail = result.get("diagnostic", {})
                 logger.warning(
                     "Graph parser failed capture=%s epoch=%s stage=%s traceback=%s",
-                    event["id"], artifacts.reference_epoch, detail.get("stage"), detail.get("traceback"),
+                    event["id"],
+                    artifacts.reference_epoch,
+                    detail.get("stage"),
+                    detail.get("traceback"),
                 )
                 if "sqlite_errorcode" in detail:
                     error = sqlite3.OperationalError(result["error"])
                     error.sqlite_errorcode = detail["sqlite_errorcode"]
                     error.sqlite_errorname = detail["sqlite_errorname"]
-                    logger.warning("Graph parser SQLite code=%s name=%s",
-                                   error.sqlite_errorcode, error.sqlite_errorname)
+                    logger.warning("Graph parser SQLite code=%s name=%s", error.sqlite_errorcode, error.sqlite_errorname)
                     raise error
                 raise ValueError(result["error"])
             return restore_projection(result)
@@ -128,12 +142,18 @@ def parse(event, artifacts, *, document_contexts=None, open_world=False, **extra
                          event["id"], artifacts.reference_epoch, time.monotonic() - started, process.returncode)
             if process.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGTERM)
+                    if os.name == "nt":
+                        process.terminate()
+                    else:
+                        os.killpg(process.pid, signal.SIGTERM)
                 try:
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
+                        if os.name == "nt":
+                            process.kill()
+                        else:
+                            os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 subprocess.run(
@@ -149,6 +169,7 @@ def parse(event, artifacts, *, document_contexts=None, open_world=False, **extra
             diagnostics.unlink(missing_ok=True)
             output.unlink(missing_ok=True)
             output.with_suffix(".tmp").unlink(missing_ok=True)
+            shutil.rmtree(invocation)
             if marker:
                 artifacts.delete(marker)
 
@@ -158,23 +179,23 @@ def main():
     request = json.load(sys.stdin)
     artifacts = None
     stage = "initialization"
+    projection = None
+    result = None
     try:
         from shyhurricane.graph.epoch_catalog import SnapshotArtifacts
         from shyhurricane.graph.extract import extract
-        from shyhurricane.graph.model import projection_snapshot
 
         root = Path(request["root"])
         marker = request["snapshot_path"]
         artifacts = SnapshotArtifacts(root, marker)
         artifacts.map_owner = request["event"]["id"]
         stage = "extraction"
-        result = projection_snapshot(
-            extract(
-                request["event"], artifacts,
-                document_contexts=request["document_contexts"],
-                open_world=request["open_world"],
-                **request.get("extract_options", {}),
-            )
+        projection = extract(
+            request["event"],
+            artifacts,
+            document_contexts=request["document_contexts"],
+            open_world=request["open_world"],
+            **request.get("extract_options", {}),
         )
     except ArchivePending:
         result = {"archive_pending": True}
@@ -203,7 +224,11 @@ def main():
     with temporary.open("w") as stream:
         os.chmod(temporary, 0o600)
         with parser_stage("serialization"):
-            json.dump(result, stream)
+            if projection is not None:
+                projection.write_json(stream)
+            else:
+                json.dump({"type": "error", "data": result}, stream)
+                stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, output)

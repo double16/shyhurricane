@@ -724,7 +724,26 @@ if (require.main === module) {
       }
       process.stdout.write(JSON.stringify(result));
     } else {
-      process.stdout.write(JSON.stringify(analyze(request.source, request.filename, request.mode)));
+      const result = analyze(request.source, request.filename, request.mode);
+      const write = (record) => require("node:fs").writeSync(1, JSON.stringify(record) + "\n");
+      const streaming = ["nodes", "edges", "references", "next_manifest_chunks", "next_modules", "component_groups", "component_edges"];
+      const emit = (value, prefix = "") => {
+        const metadata = { ...value };
+        delete metadata.archive;
+        delete metadata.components;
+        for (const key of streaming) delete metadata[key];
+        if (!prefix) metadata.ir_format = 1;
+        write({ type: prefix + "metadata", data: metadata });
+        for (const key of streaming) {
+          for (const item of (key === "component_groups" ? value.components?.groups :
+            key === "component_edges" ? value.components?.edges : value[key]) || []) {
+            write({ type: prefix + key, data: item });
+          }
+        }
+      };
+      emit(result);
+      if (result.archive) emit(result.archive, "archive_");
+      write({ type: "end", data: null });
     }
   });
 }

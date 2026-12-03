@@ -406,4 +406,6 @@ def test_parser_main_flushes_metrics_before_serializing_result(tmp_path, event, 
     lines = [json.loads(line) for line in diagnostics.read_text().splitlines()]
     result = next(value for value in lines if value["stage"] == "performance" and value["final"])
     assert result["counts"]["records"] == 500 and result["operations"] == 1
-    assert json.loads(output.read_text())["event"]["id"] == capture["id"]
+    output_lines = [json.loads(line) for line in output.read_text().splitlines()]
+    metadata = next(line["data"] for line in output_lines if line["type"] == "metadata")
+    assert metadata["event"]["id"] == capture["id"]

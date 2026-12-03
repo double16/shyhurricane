@@ -78,6 +78,7 @@ class Projection:
     def __init__(self, event: dict):
         self.event = event
         self.url = web_url(event["data"]["url"]) or event["data"]["url"]
+        self.library_analysis = event.get("library_analysis", "summary")
         self.nodes: dict[str, dict] = {}
         self.edges: dict[str, dict] = {}
         self.evidence: dict[str, dict] = {}
@@ -158,6 +159,37 @@ class Projection:
         }
         return edge_id
 
+    def write_json(self, stream):
+        """Streaming serialization matching projection_snapshot exactly, in JSONL format."""
+        import json
+
+        context_lists = sorted(
+            {
+                tuple(record.get("context_urls", []))
+                for name in ("nodes", "evidence")
+                for record in getattr(self, name).values()
+                if isinstance(record.get("context_urls"), list)
+            }
+        )
+        lookup = {urls: i for i, urls in enumerate(context_lists)}
+
+        state = {k: v for k, v in self.__dict__.items() if k not in {"nodes", "evidence", "edges"}}
+        state["event"] = compact_event(self.event)
+        state["_context_lists"] = [list(urls) for urls in context_lists]
+
+        json.dump({"type": "metadata", "data": state}, stream, ensure_ascii=False)
+        stream.write("\n")
+
+        for name in ("nodes", "evidence", "edges"):
+            collection = getattr(self, name)
+            for key, record in collection.items():
+                if name != "edges" and "context_urls" in record and isinstance(record["context_urls"], list):
+                    v = {**record, "context_urls": {"_context_list": lookup[tuple(record["context_urls"])]}}
+                else:
+                    v = record
+                json.dump({"type": name, "key": key, "data": v}, stream, separators=(",", ":"), ensure_ascii=False)
+                stream.write("\n")
+
 
 def compact_event(event):
     """Capture bodies stay in the immutable capture artifact, not every planning checkpoint."""
@@ -168,6 +200,8 @@ def compact_event(event):
 
 def projection_snapshot(projection):
     """Intern repeated context arrays in JSON checkpoints and publication digests."""
+    if isinstance(projection, dict):
+        return projection
     state = dict(projection.__dict__)
     state["event"] = compact_event(projection.event)
     arrays = sorted({
@@ -191,6 +225,8 @@ def projection_snapshot(projection):
 
 
 def restore_projection(snapshot):
+    if not isinstance(snapshot, dict):
+        return snapshot
     state = dict(snapshot)
     arrays = state.pop("_context_lists", [])
     for collection in ("nodes", "evidence"):
