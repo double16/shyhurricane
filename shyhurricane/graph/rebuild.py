@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from uuid import uuid4
 
 from shyhurricane.data_paths import add_data_dir_argument, qdrant_location, resolve_data_dir
@@ -111,7 +111,11 @@ def main():
         db = qdrant_location(root)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print(json.dumps(rebuild(db, mode=args.mode, target=args.target, dry_run=args.dry_run)))
+    from shyhurricane.native_databases import database_lock
+
+    with nullcontext() if args.dry_run else database_lock(root):
+        result = rebuild(db, mode=args.mode, target=args.target, dry_run=args.dry_run)
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

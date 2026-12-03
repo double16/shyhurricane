@@ -89,26 +89,7 @@ def endpoint(root, explicit=None):
     location = qdrant_location(root)
     if os.environ.get("QDRANT"):
         return f"http://{location}"
-    name = "qdrant-shyhurricane-" + hashlib.sha256(location.encode()).hexdigest()[:12]
-    result = subprocess.run(
-        ["docker", "inspect", name],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    container = json.loads(result.stdout)[0]
-    if not container["State"]["Running"]:
-        raise ValueError("Existing Qdrant container is stopped; start it separately or use --graph-only")
-    if container.get("HostConfig", {}).get("NetworkMode") == "host":
-        environment = dict(item.split("=", 1) for item in container["Config"]["Env"] if "=" in item)
-        return f"http://127.0.0.1:{int(environment['QDRANT__SERVICE__HTTP_PORT'])}"
-    bindings = container["NetworkSettings"]["Ports"]["6333/tcp"]
-    binding = next((item for item in bindings if item["HostIp"] == "127.0.0.1"), bindings[0])
-    host = binding["HostIp"]
-    host = "127.0.0.1" if host in {"", "0.0.0.0", "::"} else host
-    host = f"[{host}]" if ":" in host else host
-    return f"http://{host}:{binding['HostPort']}"
+    raise ValueError("Set QDRANT or pass --qdrant-url for an existing Qdrant server")
 
 
 def headers(value):

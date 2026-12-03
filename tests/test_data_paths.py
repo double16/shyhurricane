@@ -199,6 +199,7 @@ def test_maintenance_cli_uses_shared_root(monkeypatch, tmp_path, capsys, command
     selected = tmp_path / "selected"
     monkeypatch.setattr(data_paths, "default_data_dir", lambda: tmp_path)
     monkeypatch.setattr("sys.argv", [command, "--data-dir", "selected"])
+    monkeypatch.setenv("QDRANT", "localhost:6333")
     calls = []
 
     def operation(db, **kwargs):
@@ -207,7 +208,7 @@ def test_maintenance_cli_uses_shared_root(monkeypatch, tmp_path, capsys, command
 
     monkeypatch.setattr(module, command, operation)
     module.main()
-    assert calls == [(str(selected / "qdrant"), selected)]
+    assert calls == [("localhost:6333", selected)]
     if command == "rebuild":
         assert json.loads(capsys.readouterr().out)["dry_run"]
 

@@ -1,0 +1,360 @@
+import io
+from unittest.mock import MagicMock
+
+import pytest
+
+from shyhurricane import native_databases as native
+from shyhurricane.db import qdrant_host_port
+from shyhurricane.graph.database import memory_environment, resolve_uri
+
+
+@pytest.mark.parametrize(("system", "arch", "asset"), [
+    ("Darwin", "aarch64", "aarch64-apple-darwin.tar.gz"),
+    ("Darwin", "x86_64", "x86_64-apple-darwin.tar.gz"),
+    ("Linux", "arm64", "aarch64-unknown-linux-musl.tar.gz"),
+    ("Linux", "amd64", "x86_64-unknown-linux-musl.tar.gz"),
+    ("Windows", "AMD64", "x86_64-pc-windows-msvc.zip"),
+])
+def test_release_matrix(system, arch, asset):
+    assert native.release("qdrant", system, arch)[1].endswith(asset)
+    for database in ("neo4j", "qdrant"):
+        assert len(bytes.fromhex(native.release(database, system, arch)[2])) == 32
+
+
+def test_unknown_platform():
+    with pytest.raises(ValueError, match="Configure QDRANT"):
+        native.release("qdrant", "Windows", "ARM64")
+
+
+def test_endpoints(monkeypatch, tmp_path):
+    monkeypatch.setenv("QDRANT", "localhost:6333")
+    monkeypatch.setenv("NEO4J", "bolt://localhost:7687")
+    popen = MagicMock()
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    with native.native_databases(tmp_path):
+        assert qdrant_host_port("localhost:6333") == ("localhost", 6333)
+        assert resolve_uri("bolt://localhost:7687") == "bolt://localhost:7687"
+    popen.assert_not_called()
+    for endpoint in ("/store", "localhost:0", "localhost:65536", "a b:42"):
+        with pytest.raises(ValueError):
+            qdrant_host_port(endpoint)
+    with pytest.raises(ValueError):
+        resolve_uri("/store")
+
+
+def test_mixed_endpoints(monkeypatch, tmp_path, caplog):
+    monkeypatch.delenv("QDRANT", raising=False)
+    monkeypatch.setenv("NEO4J", "bolt://localhost:7687")
+    process = MagicMock()
+    caplog.set_level("INFO", logger=native.__name__)
+    process.stdout = io.StringIO(
+        '{"install_progress": "Downloading qdrant 1.20.2"}\n'
+        '{"QDRANT": "127.0.0.1:6333"}\n'
+    )
+    popen = MagicMock(return_value=process)
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    with native.native_databases(tmp_path):
+        assert native.os.environ["QDRANT"] == "127.0.0.1:6333"
+        assert popen.call_args.args[0][-1] == "qdrant"
+    assert "QDRANT" not in native.os.environ
+    process.stdin.close.assert_called_once()
+    assert "Downloading qdrant 1.20.2" in caplog.messages
+
+
+def test_startup_error(monkeypatch, tmp_path):
+    monkeypatch.delenv("NEO4J", raising=False)
+    process = MagicMock()
+    process.stdout = io.StringIO('{"error": "cannot start"}\n')
+    monkeypatch.setattr(native.subprocess, "Popen", MagicMock(return_value=process))
+    with pytest.raises(RuntimeError, match="cannot start"), native.native_databases(tmp_path, qdrant=False):
+        pytest.fail("Unexpected successful startup")
+    process.wait.assert_called_once()
+
+
+def test_bad_archive_checksum(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "urlopen", lambda *args, **kwargs: io.BytesIO(b"invalid"))
+    with pytest.raises(ValueError, match="Checksum mismatch"):
+        native.install(tmp_path, "qdrant", "Darwin", "arm64")
+    assert list((tmp_path / "releases").iterdir()) == []
+
+
+def test_neo4j_memory(monkeypatch):
+    monkeypatch.setenv("NEO4J_HEAP_SIZE", "2g")
+    monkeypatch.setenv("NEO4J_PAGECACHE_SIZE", "512m")
+    monkeypatch.setenv("NEO4J_TRANSACTION_MEMORY_LIMIT", "128m")
+    assert memory_environment() == [
+        "NEO4J_server_memory_heap_initial__size=2g",
+        "NEO4J_server_memory_heap_max__size=2g",
+        "NEO4J_server_memory_pagecache_size=512m",
+        "NEO4J_dbms_memory_transaction_total_max=128m",
+    ]
+
+
+def test_install_and_reuse(monkeypatch, tmp_path):
+    import hashlib
+    import tarfile
+
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        binary = tarfile.TarInfo("qdrant")
+        binary.mode = 0o755
+        binary.size = 2
+        tar.addfile(binary, io.BytesIO(b"ok"))
+    data = archive.getvalue()
+    monkeypatch.setattr(native, "release", lambda *args: (
+        "1", "https://example.com/qdrant.tar.gz", hashlib.sha256(data).hexdigest(),
+    ))
+    download = MagicMock(return_value=io.BytesIO(data))
+    monkeypatch.setattr(native, "urlopen", download)
+    stages = []
+    installed = native.install(tmp_path, "qdrant", "Darwin", "arm64", progress=stages.append)
+    assert (installed / "qdrant").read_bytes() == b"ok"
+    assert native.install(tmp_path, "qdrant", "Darwin", "arm64", progress=stages.append) == installed
+    assert [stage.split()[0] for stage in stages] == ["Downloading", "Verifying", "Installing", "Installed"]
+    download.assert_called_once()
+
+
+def test_qdrant_loopback_config(monkeypatch, tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(native, "install", lambda *args: directory)
+    monkeypatch.setattr(native, "ports", lambda count: [12345, 12346])
+    monkeypatch.setenv("QDRANT__SERVICE__HOST", "0.0.0.0")
+    popen = MagicMock()
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    monkeypatch.setattr(native, "wait_ready", MagicMock())
+    processes = []
+    endpoint = native.start_database(tmp_path, "qdrant", processes, native.threading.Event())
+    assert endpoint == "127.0.0.1:12345"
+    assert processes == [popen.return_value]
+    assert popen.call_args.kwargs["env"]["QDRANT__SERVICE__HOST"] == "127.0.0.1"
+    assert native.yaml.safe_load((directory / "qdrant.yaml").read_text())["service"]["http_port"] == 12345
+
+
+def test_neo4j_configuration(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "java_environment", lambda: {})
+    args, env = native.neo4j_command(tmp_path, tmp_path, 12345, False)
+    assert args == [str(tmp_path / "bin" / "neo4j"), "console"]
+    config = (tmp_path / "conf" / "neo4j.conf").read_text()
+    assert "server.bolt.listen_address=127.0.0.1:12345" in config
+    assert "server.memory.heap.initial_size=1g" in config
+    assert env["NEO4J_CONF"] == str(tmp_path / "conf")
+
+
+def test_child_exit_before_ready(tmp_path):
+    process = MagicMock()
+    process.poll.return_value = 2
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        native.wait_ready("qdrant", "127.0.0.1:1", process, tmp_path / "console.log", native.threading.Event())
+
+
+def test_distinct_ports():
+    first, second = native.ports(2)
+    assert first != second
+    assert first > 0 and second > 0
+
+
+def test_exclusive_database_lock(tmp_path):
+    with native.database_lock(tmp_path):
+        with pytest.raises(RuntimeError, match="Another process owns"), native.database_lock(tmp_path):
+            pytest.fail("Acquired a second lock")
+    with native.database_lock(tmp_path):
+        assert (tmp_path / "databases" / "owner.lock").exists()
+
+
+def test_supervisor_cleans_up_after_partial_failure(monkeypatch, tmp_path, capsys):
+    request = MagicMock()
+    monkeypatch.setattr(native, "guardian_request", request)
+    monkeypatch.setattr(native.threading, "Thread", MagicMock())
+    monkeypatch.setattr(native, "recover_database", MagicMock(side_effect=[
+        ({"pid": 1}, "bolt://localhost:7687", True),
+        ({"pid": 2}, "localhost:6333", False),
+        RuntimeError("startup failed"),
+    ]))
+    with pytest.raises(RuntimeError, match="startup failed"):
+        native.supervise(tmp_path, ["neo4j", "qdrant", "test"])
+    request.assert_called_once_with({"pid": 1}, "stop")
+    assert not capsys.readouterr().out
+
+
+def test_ready_checks_qdrant_endpoints(monkeypatch):
+    opener = MagicMock()
+    monkeypatch.setattr(native, "urlopen", opener)
+    native.ready("qdrant", "127.0.0.1:1")
+    assert [call.args[0] for call in opener.call_args_list] == [
+        "http://127.0.0.1:1/readyz",
+        "http://127.0.0.1:1/collections",
+    ]
+
+
+@pytest.mark.parametrize(("version", "accepted"), [
+    ('openjdk version "20.0.2"', False),
+    ('openjdk version "21.0.7"', True),
+    ('java version "25"', True),
+    ('openjdk version "27.0.1"', True),
+    ("unknown version", False),
+])
+def test_java_validation(monkeypatch, version, accepted):
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+    monkeypatch.setattr(native.shutil, "which", lambda name: name)
+    command = MagicMock()
+    monkeypatch.setattr(native.subprocess, "run", command)
+    command.return_value.stderr = version
+    command.return_value.stdout = ""
+    if accepted:
+        assert "JAVA_HOME" not in native.java_environment()
+    else:
+        with pytest.raises(ValueError, match="requires Java 21 or newer"):
+            native.java_environment()
+
+
+def test_windows_password_stays_out_of_command(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "java_environment", lambda: {"NEO4J_PASSWORD": "secret&value"})
+    (tmp_path / "logs").mkdir()
+    runner = MagicMock()
+    runner.return_value.returncode = 0
+    monkeypatch.setattr(native.subprocess, "run", runner)
+    command, env = native.neo4j_command(tmp_path, tmp_path, 12345, True)
+    assert command[0] == "powershell.exe"
+    assert "NEO4J_PASSWORD" not in env
+    assert "secret&value" not in str(runner.call_args.args)
+    assert runner.call_args.kwargs["env"]["NEO4J_INIT_PASSWORD"] == "secret&value"
+
+
+def test_stop_process_escalates_after_timeout(monkeypatch):
+    process = MagicMock(pid=123)
+    process.wait.side_effect = [native.subprocess.TimeoutExpired("server", 20), 0]
+    kill = MagicMock()
+    monkeypatch.setattr(native.os, "killpg", kill, raising=False)
+    native.stop_process(process)
+    if native.os.name != "nt":
+        assert [call.args for call in kill.call_args_list] == [
+            (123, native.signal.SIGTERM), (123, native.signal.SIGKILL),
+        ]
+
+
+def test_ready_retries_then_succeeds(monkeypatch, tmp_path):
+    probe = MagicMock(side_effect=[OSError, None])
+    monkeypatch.setattr(native, "ready", probe)
+    process = MagicMock()
+    process.poll.return_value = None
+    native.wait_ready("neo4j", "bolt://localhost:7687", process, tmp_path / "console.log", MagicMock(
+        is_set=MagicMock(return_value=False),
+    ))
+    assert probe.call_count == 2
+
+
+def test_unexpected_supervisor_exit(monkeypatch, tmp_path):
+    monkeypatch.delenv("QDRANT", raising=False)
+    process = MagicMock()
+    process.stdout = io.StringIO("")
+    process.wait.side_effect = [native.subprocess.TimeoutExpired("supervisor", 55), 0]
+    monkeypatch.setattr(native.subprocess, "Popen", MagicMock(return_value=process))
+    with pytest.raises(RuntimeError, match="exited before"), native.native_databases(tmp_path, neo4j=False):
+        pytest.fail("Unexpected successful startup")
+    process.kill.assert_called_once()
+
+
+def test_supervise_publishes_endpoints(monkeypatch, tmp_path, capsys):
+    request = MagicMock()
+    event = native.threading.Event()
+    event.set()
+    monkeypatch.setattr(native.threading, "Event", lambda: event)
+    monkeypatch.setattr(native.threading, "Thread", MagicMock())
+    monkeypatch.setattr(native, "guardian_request", request)
+    monkeypatch.setattr(native, "recover_database", lambda *args: ({"pid": 1}, "127.0.0.1:6333", False))
+    native.supervise(tmp_path, ["qdrant"])
+    request.assert_called_once_with({"pid": 1}, "stop")
+    assert capsys.readouterr().out.strip() == '{"QDRANT": "127.0.0.1:6333"}'
+
+
+def test_windows_job_contains_children(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    job = object()
+    api = SimpleNamespace(GetCurrentProcess=MagicMock(return_value="supervisor"))
+    jobs = SimpleNamespace(
+        CreateJobObject=MagicMock(return_value=job),
+        QueryInformationJobObject=MagicMock(return_value={"BasicLimitInformation": {"LimitFlags": 1}}),
+        SetInformationJobObject=MagicMock(),
+        AssignProcessToJobObject=MagicMock(),
+        JobObjectExtendedLimitInformation=9,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=0x2000,
+    )
+    monkeypatch.setitem(sys.modules, "win32api", api)
+    monkeypatch.setitem(sys.modules, "win32job", jobs)
+    assert native.windows_job() is job
+    jobs.AssignProcessToJobObject.assert_called_once_with(job, "supervisor")
+    assert jobs.SetInformationJobObject.call_args.args[2]["BasicLimitInformation"]["LimitFlags"] == 0x2001
+
+
+def test_failed_java_discovery(monkeypatch):
+    monkeypatch.setenv("JAVA_HOME", "/nonexistent-jdk")
+    monkeypatch.setattr(native.shutil, "which", lambda name: None)
+    with pytest.raises(ValueError, match="Install Java 21"):
+        native.java_environment()
+
+
+def test_guardian_authentication():
+    stream = io.BytesIO()
+    token = "a1" * 32
+    native.exchange(stream, token, ["nonce", "status"])
+    stream.seek(0)
+    assert native.exchange(stream, token) == ["nonce", "status"]
+    stream.seek(0)
+    with pytest.raises(ValueError, match="authentication"):
+        native.exchange(stream, "b2" * 32)
+
+
+def test_reattach_to_verified_guardian(monkeypatch, tmp_path):
+    import json
+
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    record = {"version": 1, "directory": str(directory), "pid": 42, "created": 123}
+    (directory / "runtime.json").write_text(json.dumps(record))
+    process = MagicMock()
+    process.create_time.return_value = 123
+    monkeypatch.setattr(native.psutil, "Process", lambda pid: process)
+    status = {"endpoint": "127.0.0.1:6333", "pid": 43}
+    monkeypatch.setattr(native, "guardian_request", MagicMock(return_value=status))
+    monkeypatch.setattr(native, "ready", MagicMock())
+    assert native.recover_database(tmp_path, "qdrant", native.threading.Event()) == (record, status["endpoint"], False)
+    process.create_time.return_value = 456
+    with pytest.raises(RuntimeError, match="Cannot verify qdrant guardian"):
+        native.recover_database(tmp_path, "qdrant", native.threading.Event())
+
+
+def test_replace_unhealthy_guardian(monkeypatch, tmp_path):
+    import json
+
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    original = {"version": 1, "directory": str(directory), "pid": 42, "created": 123}
+    replacement = {**original, "pid": 44}
+    path.write_text(json.dumps(original))
+    process = MagicMock()
+    process.create_time.return_value = 123
+    monkeypatch.setattr(native.psutil, "Process", lambda pid: process)
+
+    def request(record, command):
+        if command == "replace":
+            path.unlink()
+            return {}
+        return {"endpoint": "127.0.0.1:6333", "pid": record["pid"] + 1}
+
+    def spawn(*args, **kwargs):
+        path.write_text(json.dumps(replacement))
+        return MagicMock(pid=44, poll=MagicMock(return_value=None))
+
+    rpc = MagicMock(side_effect=request)
+    monkeypatch.setattr(native, "guardian_request", rpc)
+    monkeypatch.setattr(native, "ready", MagicMock(side_effect=OSError))
+    monkeypatch.setattr(native, "install", MagicMock())
+    monkeypatch.setattr(native.subprocess, "Popen", spawn)
+    assert native.recover_database(tmp_path, "qdrant", native.threading.Event()) == (
+        replacement, "127.0.0.1:6333", True,
+    )
+    rpc.assert_any_call(original, "replace")

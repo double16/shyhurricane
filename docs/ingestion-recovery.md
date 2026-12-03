@@ -26,9 +26,7 @@ Use `--quiet` to suppress progress while retaining errors. Direct Python calls t
 silent unless a `Progress` reporter is supplied.
 
 `--data-dir` and `DATA_DIR` follow the [application storage conventions](configuration.md#application-data-directory). Without
-`--qdrant-url`, the exporter uses the existing `QDRANT` environment variable, or inspects the
-already-running managed container for the selected directory. It never starts containers or
-initializes application services. Use `--graph-only` to recover captures without Qdrant; this
+`--qdrant-url`, the exporter uses the existing `QDRANT` environment variable. It connects to an already-running database. Use `--graph-only` to recover captures without Qdrant; this
 produces an empty findings file. No target applications are contacted.
 
 All surviving graph captures are included, including historical captures absent from Qdrant.

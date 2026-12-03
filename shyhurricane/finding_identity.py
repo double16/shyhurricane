@@ -1,11 +1,12 @@
 """Conservative identities and cross-process serialization for finding saves."""
 
-import fcntl
 import hashlib
 import json
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+
+import portalocker
 
 from shyhurricane.target_info import parse_target_info
 
@@ -45,8 +46,8 @@ def finding_fingerprint(target: str, markdown: str) -> str:
 def finding_save_lock(path: Path):
     """Hold one assessment-wide lock through lookup, persistence, and downstream handoff."""
     with path.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        portalocker.lock(stream, portalocker.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(stream, fcntl.LOCK_UN)
+            portalocker.unlock(stream)

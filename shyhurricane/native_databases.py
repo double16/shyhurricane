@@ -1,0 +1,521 @@
+"""Install and supervise the native database servers for one data directory."""
+
+import contextlib
+import hashlib
+import hmac
+import json
+import logging
+import os
+import platform
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from urllib.request import urlopen
+
+import portalocker
+import psutil
+import yaml
+
+logger = logging.getLogger(__name__)
+
+NEO4J_VERSION = "2026.10.0"
+QDRANT_VERSION = "1.20.2"
+_windows_job_handle = None
+NEO4J_DIGESTS = {
+    "unix.tar.gz": "36f68f8af6ab86f29b2ebe46361f50fc9be68076156623e86d1e12b801169d6d",
+    "windows.zip": "3afef638787e4434ff6b0f90fc3f497b6a69772756a034a681a7e11f420d272f",
+}
+QDRANT_ASSETS = {
+    ("Darwin", "arm64"): ("aarch64-apple-darwin.tar.gz",
+                          "385b244e6283968b2be926358541b5bc19b9ada7ea9586e900684388bc912d5f"),
+    ("Darwin", "x86_64"): ("x86_64-apple-darwin.tar.gz",
+                           "73a6538ccccb892ec2c6fa3431faf1e73fba7eb2179079adbd0c65ae4c55bf6a"),
+    ("Linux", "arm64"): ("aarch64-unknown-linux-musl.tar.gz",
+                         "c0c16a08440213b89facfbd2dd3cf4cd6fa222c1260b057a0ea77b41a75774c0"),
+    ("Linux", "x86_64"): ("x86_64-unknown-linux-musl.tar.gz",
+                          "7c3e956b97830a9faa6391540330380c2fa4aa2f92df99bd8d1880a703b922af"),
+    ("Windows", "x86_64"): ("x86_64-pc-windows-msvc.zip",
+                            "7a5290b9ef1b204b250a1626ddafec580647ba3cc62ba1630b3a8efdc2718b32"),
+}
+
+
+def release(database, system, machine):
+    arch = {"amd64": "x86_64", "aarch64": "arm64"}.get(machine.lower(), machine.lower())
+    if (system, arch) not in QDRANT_ASSETS:
+        raise ValueError(f"Unsupported native database platform {system}/{machine}. Configure {database.upper()}.")
+    if database == "neo4j":
+        suffix = "windows.zip" if system == "Windows" else "unix.tar.gz"
+        name = f"neo4j-community-{NEO4J_VERSION}-{suffix}"
+        return NEO4J_VERSION, f"https://dist.neo4j.org/{name}", NEO4J_DIGESTS[suffix]
+    suffix, digest = QDRANT_ASSETS[system, arch]
+    return QDRANT_VERSION, f"https://github.com/qdrant/qdrant/releases/download/v{QDRANT_VERSION}/qdrant-{suffix}", digest
+
+
+def install(directory, database, system, machine, *, progress=logger.info):
+    version, url, digest = release(database, system, machine)
+    destination = directory / "releases" / version
+    if destination.is_dir():
+        return destination
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+        stage = Path(stage)
+        archive = stage / url.rsplit("/", 1)[-1]
+        progress(f"Downloading {database} {version}")
+        with urlopen(url, timeout=60) as source, archive.open("wb") as output:
+            shutil.copyfileobj(source, output)
+        progress(f"Verifying SHA-256 for {database} {version}")
+        with archive.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                raise ValueError(f"Checksum mismatch for {database} at {archive}")
+        progress(f"Installing {database} {version} into {destination}")
+        extracted = stage / "extracted"
+        kwargs = {"filter": "data"} if archive.name.endswith(".tar.gz") else {}
+        shutil.unpack_archive(archive, extracted, **kwargs)
+        home = extracted / f"neo4j-community-{version}" if database == "neo4j" else extracted
+        executable = ("bin/neo4j.bat" if system == "Windows" else "bin/neo4j") if database == "neo4j" else (
+            "qdrant.exe" if system == "Windows" else "qdrant"
+        )
+        if not (home / executable).is_file():
+            raise ValueError(f"{database} archive is missing {executable}")
+        home.rename(destination)
+    progress(f"Installed {database} {version} into {destination}")
+    return destination
+
+
+def ports(count):
+    with contextlib.ExitStack() as stack:
+        listeners = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for listener in listeners:
+            listener.bind(("127.0.0.1", 0))
+        return [listener.getsockname()[1] for listener in listeners]
+
+
+def java_environment():
+    env = os.environ.copy()
+    java_home = env.get("JAVA_HOME")
+    executable = str(Path(java_home) / "bin" / "java") if java_home else shutil.which("java")
+    if executable is None or shutil.which(executable) is None:
+        raise ValueError("Install Java 21 or newer and set JAVA_HOME or put java on PATH")
+    result = subprocess.run([executable, "-version"], capture_output=True, text=True, timeout=10, check=True)
+    version = re.search(r'(?m)^(?:openjdk|java) version "(\d+)(?=[."+-])', result.stderr + "\n" + result.stdout)
+    if version is None or int(version[1]) < 21:
+        raise ValueError("Managed Neo4j requires Java 21 or newer")
+    return env
+
+
+def neo4j_command(directory, home, port, windows):
+    from shyhurricane.graph.database import memory_environment
+
+    env = java_environment()
+    config = directory / "conf"
+    config.mkdir(exist_ok=True)
+    settings = {
+        "server.directories.data": (directory / "store").as_posix(),
+        "server.directories.transaction.logs.root": (directory / "transactions").as_posix(),
+        "server.directories.logs": (directory / "logs").as_posix(),
+        "server.directories.run": (directory / "run").as_posix(),
+        "server.default_listen_address": "127.0.0.1",
+        "server.bolt.listen_address": f"127.0.0.1:{port}",
+        "server.bolt.advertised_address": f"127.0.0.1:{port}",
+        "server.http.enabled": "false",
+        "server.https.enabled": "false",
+        "dbms.usage_report.enabled": "false",
+        "dbms.security.auth_enabled": str(bool(env.get("NEO4J_PASSWORD"))).lower(),
+    }
+    for item in memory_environment():
+        key, value = item.removeprefix("NEO4J_").split("=", 1)
+        settings[key.replace("__", "@").replace("_", ".").replace("@", "_")] = value
+    (config / "neo4j.conf").write_text("".join(f"{key}={value}\n" for key, value in settings.items()), encoding="utf-8")
+    env.update(NEO4J_HOME=str(home), NEO4J_CONF=str(config))
+    password = env.pop("NEO4J_PASSWORD", None)
+    if windows:
+        powershell = [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+        ]
+        module = 'Import-Module (Join-Path $env:NEO4J_HOME "bin/Neo4j-Management.psd1"); '
+        command = powershell + [module + "exit (Invoke-Neo4j console)"]
+        admin = powershell + [module + "exit (Invoke-Neo4jAdmin dbms set-initial-password $env:NEO4J_INIT_PASSWORD)"]
+        admin_env = {**env, "NEO4J_INIT_PASSWORD": password} if password else env
+    else:
+        command = [str(home / "bin" / "neo4j"), "console"]
+        admin = [str(home / "bin" / "neo4j-admin"), "dbms", "set-initial-password", password]
+        admin_env = env
+    if password and not (directory / "store" / "databases" / "system").exists():
+        logfile = directory / "logs" / "console.log"
+        try:
+            with logfile.open("ab") as log:
+                result = subprocess.run(admin, env=admin_env, stdout=log, stderr=log, timeout=60, check=False)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Neo4j password initialization timed out. See {logfile}") from None
+        if result.returncode:
+            raise RuntimeError(f"Neo4j password initialization failed. See {logfile}")
+    return command, env
+
+
+def ready(database, endpoint):
+    if database == "neo4j":
+        from neo4j import GraphDatabase
+
+        password = os.environ.get("NEO4J_PASSWORD")
+        auth = (os.environ.get("NEO4J_USERNAME", "neo4j"), password) if password else None
+        with GraphDatabase.driver(endpoint, auth=auth, connection_timeout=2, max_transaction_retry_time=0) as driver:
+            driver.execute_query("RETURN 1", database_="neo4j")
+    else:
+        for path in ("readyz", "collections"):
+            with urlopen(f"http://{endpoint}/{path}", timeout=2) as response:
+                response.read()
+
+
+def wait_ready(database, endpoint, process, logfile, stopping):
+    deadline = time.monotonic() + 120
+    while not stopping.is_set() and time.monotonic() < deadline and process.poll() is None:
+        try:
+            ready(database, endpoint)
+            return
+        except Exception:
+            stopping.wait(0.5)
+    raise RuntimeError(f"{database} exited or did not become ready. See {logfile}")
+
+
+def start_database(root, database, processes, stopping):
+    system = platform.system()
+    windows = system == "Windows"
+    directory = root / "databases" / database
+    home = install(directory, database, system, platform.machine())
+    logfile = directory / "logs" / "console.log"
+    logfile.parent.mkdir(exist_ok=True)
+    if database == "neo4j":
+        port, = ports(1)
+        args, env = neo4j_command(directory, home, port, windows)
+        endpoint = f"bolt://127.0.0.1:{port}"
+    else:
+        port, grpc = ports(2)
+        config = directory / "qdrant.yaml"
+        config.write_text(yaml.safe_dump({
+            "storage": {"storage_path": str(directory / "store"), "snapshots_path": str(directory / "snapshots")},
+            "service": {"host": "127.0.0.1", "http_port": port, "grpc_port": grpc},
+        }), encoding="utf-8")
+        args = [str(home / ("qdrant.exe" if windows else "qdrant")), "--config-path", str(config)]
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("QDRANT__")}
+        env.update(
+            QDRANT__SERVICE__HOST="127.0.0.1",
+            QDRANT__SERVICE__HTTP_PORT=str(port),
+            QDRANT__SERVICE__GRPC_PORT=str(grpc),
+            QDRANT__STORAGE__STORAGE_PATH=str(directory / "store"),
+            QDRANT__STORAGE__SNAPSHOTS_PATH=str(directory / "snapshots"),
+        )
+        endpoint = f"127.0.0.1:{port}"
+    with logfile.open("ab") as log:
+        process = subprocess.Popen(
+            args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            start_new_session=not windows, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
+        )
+    processes.append(process)
+    wait_ready(database, endpoint, process, logfile, stopping)
+    return endpoint
+
+
+def stop_process(process, *, force=True):
+    windows = os.name == "nt"
+    with contextlib.suppress(OSError):
+        if windows:
+            if process.poll() is None:
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        if not force:
+            raise
+        if windows:
+            process.kill()
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
+
+
+def windows_job():
+    import win32api
+    import win32job
+
+    job = win32job.CreateJobObject(None, None)
+    limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+    limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
+    win32job.AssignProcessToJobObject(job, win32api.GetCurrentProcess())
+    return job
+
+
+@contextlib.contextmanager
+def database_lock(root):
+    directory = Path(root) / "databases"
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = portalocker.Lock(directory / "owner.lock", timeout=0, fail_when_locked=True)
+    try:
+        lock.acquire()
+    except portalocker.exceptions.LockException:
+        raise RuntimeError(f"Another process owns the databases under {directory}") from None
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def exchange(stream, token, message=None):
+    if message is not None:
+        payload = json.dumps(message, sort_keys=True).encode()
+        signature = hmac.digest(bytes.fromhex(token), payload, "sha256").hex().encode()
+        stream.write(signature + b" " + payload + b"\n")
+        stream.flush()
+        return None
+    signature, separator, payload = stream.readline(8192).rstrip(b"\n").partition(b" ")
+    expected = hmac.digest(bytes.fromhex(token), payload, "sha256").hex().encode()
+    if not separator or not hmac.compare_digest(signature, expected):
+        raise ValueError("Invalid database guardian authentication")
+    return json.loads(payload)
+
+
+def guardian_request(record, command):
+    nonce = secrets.token_hex(16)
+    with socket.create_connection(("127.0.0.1", record["port"]), timeout=3) as conn:
+        conn.settimeout(25 if command == "replace" else 30)
+        with conn.makefile("rwb") as stream:
+            challenge = exchange(stream, record["token"])
+            exchange(stream, record["token"], [challenge, nonce, command])
+            received, result = exchange(stream, record["token"])
+    if received != nonce:
+        raise ValueError("Invalid database guardian response")
+    if "error" in result:
+        raise RuntimeError(result["error"])
+    return result
+
+
+def write_guardian_record(path, record):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as stream:
+        temporary = Path(stream.name)
+        if os.name == "nt":
+            import win32api
+            import win32con
+            import win32security
+
+            token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+            owner, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+            acl = win32security.ACL()
+            acl.AddAccessAllowedAce(win32security.ACL_REVISION, win32con.GENERIC_ALL, owner)
+            win32security.SetNamedSecurityInfo(
+                str(temporary), win32security.SE_FILE_OBJECT,
+                win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, acl, None,
+            )
+        json.dump(record, stream)
+    temporary.replace(path)
+
+
+def guardian(root, database):
+    global _windows_job_handle
+    if os.name == "nt":
+        _windows_job_handle = windows_job()
+    directory = root / "databases" / database
+    path = directory / "runtime.json"
+    processes = []
+    with portalocker.Lock(directory / "guardian.lock", timeout=0, fail_when_locked=True), socket.socket() as listener:
+        if path.exists():
+            raise RuntimeError(f"Unresolved database guardian record at {path}")
+        listener.bind(("127.0.0.1", 0))
+        listener.settimeout(0.5)
+        record = {
+            "version": 1, "directory": str(directory), "pid": os.getpid(),
+            "created": psutil.Process().create_time(), "port": listener.getsockname()[1],
+            "token": secrets.token_hex(32),
+        }
+        write_guardian_record(path, record)
+        try:
+            endpoint = start_database(root, database, processes, threading.Event())
+            process = processes[0]
+            record.update(endpoint=endpoint, child_pid=process.pid)
+            write_guardian_record(path, record)
+            listener.listen()
+            while process.poll() is None:
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with connection:
+                    connection.settimeout(3)
+                    with connection.makefile("rwb") as stream:
+                        try:
+                            challenge = secrets.token_hex(16)
+                            exchange(stream, record["token"], challenge)
+                            received, nonce, command = exchange(stream, record["token"])
+                            if received != challenge or command not in {"status", "stop", "replace"}:
+                                continue
+                            result = {"endpoint": endpoint, "pid": process.pid}
+                            if command in {"stop", "replace"}:
+                                try:
+                                    stop_process(process, force=command == "stop")
+                                except subprocess.TimeoutExpired:
+                                    result = {"error": f"{database} PID {process.pid} did not stop. "
+                                                       f"See {directory / 'logs' / 'console.log'}"}
+                            exchange(stream, record["token"], [nonce, result])
+                        except (OSError, ValueError, TypeError):
+                            continue
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    stop_process(process)
+            path.unlink()
+
+
+def report_install_progress(message):
+    print(json.dumps({"install_progress": message}), flush=True)
+
+
+def recover_database(root, database, stopping):
+    from neo4j.exceptions import AuthError
+
+    directory = root / "databases" / database
+    path = directory / "runtime.json"
+    log = directory / "logs" / "guardian.log"
+    if path.exists():
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record["version"] != 1 or record["directory"] != str(directory):
+                raise ValueError("Guardian record does not match database directory")
+            process = psutil.Process(record["pid"])
+            if process.create_time() != record["created"]:
+                raise ValueError("Guardian PID was reused")
+            status = guardian_request(record, "status")
+        except (OSError, ValueError, psutil.Error, KeyError, TypeError) as error:
+            raise RuntimeError(f"Cannot verify {database} guardian at {path}. See {log}") from error
+        try:
+            ready(database, status["endpoint"])
+        except AuthError:
+            raise
+        except Exception:
+            guardian_request(record, "replace")
+            deadline = time.monotonic() + 5
+            while path.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if path.exists():
+                raise RuntimeError(f"{database} guardian did not release {path}")
+        else:
+            if guardian_request(record, "status") != status:
+                raise RuntimeError(f"{database} process changed during recovery. See {log}")
+            return record, status["endpoint"], False
+
+    install(directory, database, platform.system(), platform.machine(), progress=report_install_progress)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("ab") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "shyhurricane.native_databases", "--guardian", str(root), database],
+            stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=os.name != "nt",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        )
+    deadline = time.monotonic() + 300
+    while not stopping.is_set() and time.monotonic() < deadline and process.poll() is None:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        else:
+            if record["pid"] != process.pid:
+                break
+            try:
+                status = guardian_request(record, "status")
+            except (OSError, ValueError):
+                pass
+            else:
+                return record, status["endpoint"], True
+        stopping.wait(0.1)
+    raise RuntimeError(f"{database} guardian did not start. See {log}")
+
+
+def supervise(root, databases):
+    root = root.resolve()
+    managed = []
+    stopping = threading.Event()
+    owner = os.getppid()
+    started = False
+
+    def watch_owner():
+        os.read(sys.stdin.fileno(), 1)
+        stopping.set()
+
+    threading.Thread(target=watch_owner, daemon=True).start()
+    with database_lock(root):
+        try:
+            endpoints = {}
+            for database in databases:
+                record, endpoint, created = recover_database(root, database, stopping)
+                managed.append((record, created))
+                endpoints[database.upper()] = endpoint
+            print(json.dumps(endpoints), flush=True)
+            started = True
+            while not stopping.wait(0.5) and (os.name == "nt" or os.getppid() == owner):
+                pass
+        finally:
+            for record, created in reversed(managed):
+                if started or created:
+                    with contextlib.suppress(OSError, ValueError, RuntimeError):
+                        guardian_request(record, "stop")
+
+
+@contextlib.contextmanager
+def native_databases(root, *, neo4j=True, qdrant=True):
+    databases = [name for name, enabled in (("neo4j", neo4j), ("qdrant", qdrant))
+                 if enabled and name.upper() not in os.environ]
+    if not databases:
+        yield
+        return
+    process = subprocess.Popen(
+        [sys.executable, "-m", "shyhurricane.native_databases", str(root), *databases],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        start_new_session=os.name != "nt",
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+    )
+    endpoints = {}
+    try:
+        for message in process.stdout:
+            result = json.loads(message)
+            if "install_progress" not in result:
+                break
+            logger.info("%s", result["install_progress"])
+        else:
+            raise RuntimeError("Native database supervisor exited before reporting readiness")
+        if "error" in result:
+            raise RuntimeError(result["error"])
+        endpoints = result
+        os.environ.update(endpoints)
+        yield
+    finally:
+        for name in endpoints:
+            os.environ.pop(name, None)
+        try:
+            process.stdin.close()
+            process.wait(timeout=65)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        finally:
+            process.stdout.close()
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1] == "--guardian":
+            guardian(Path(sys.argv[2]), sys.argv[3])
+        else:
+            supervise(Path(sys.argv[1]), sys.argv[2:])
+    except Exception as error:
+        print(json.dumps({"error": f"Native database supervisor failed: {error}"}), flush=True)
+        sys.exit(1)

@@ -1,6 +1,5 @@
 """Opaque, expiring analysis continuations; independent from immutable saved result pages."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -9,6 +8,8 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+import portalocker
 
 from shyhurricane.graph.budget import QueryBudget
 
@@ -62,14 +63,14 @@ class QueryCursors:
             while True:
                 self.budget.check()
                 try:
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    portalocker.lock(stream, portalocker.LOCK_EX | portalocker.LOCK_NB)
                     break
-                except BlockingIOError:
+                except portalocker.exceptions.AlreadyLocked:
                     self.budget.cancelled.wait(min(0.05, self.budget.remaining()))
             try:
                 yield
             finally:
-                fcntl.flock(stream, fcntl.LOCK_UN)
+                portalocker.unlock(stream)
 
     def encode(self, state):
         chunks, size = [], 0
