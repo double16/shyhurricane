@@ -1,10 +1,10 @@
 {
   "neo4j": {
     "sha256": {
-      "unix.tar.gz": "36f68f8af6ab86f29b2ebe46361f50fc9be68076156623e86d1e12b801169d6d",
-      "windows.zip": "3afef638787e4434ff6b0f90fc3f497b6a69772756a034a681a7e11f420d272f"
+      "unix.tar.gz": "fcbccee832175fd8b873ca7d8228dbde4cb5cce43f9053833cc7517dc4dd6f31",
+      "windows.zip": "f12f4b32e3db816faae8e833e2d53a7f23393b286e3170c8ee5cfab6893d1d9c"
     },
-    "version": "2026.10.0"
+    "version": "2026.10.2"
   },
   "qdrant": {
     "sha256": {
