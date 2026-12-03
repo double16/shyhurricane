@@ -73,7 +73,7 @@ def parse(event, artifacts, *, document_contexts=None, open_world=False, **extra
                 stdout=None,
                 stderr=None,
                 env=environment,
-                start_new_session=True,
+                start_new_session=os.name != "nt",
             )
         except OSError:
             shutil.rmtree(invocation)
@@ -142,12 +142,18 @@ def parse(event, artifacts, *, document_contexts=None, open_world=False, **extra
                          event["id"], artifacts.reference_epoch, time.monotonic() - started, process.returncode)
             if process.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGTERM)
+                    if os.name == "nt":
+                        process.terminate()
+                    else:
+                        os.killpg(process.pid, signal.SIGTERM)
                 try:
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
+                        if os.name == "nt":
+                            process.kill()
+                        else:
+                            os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 subprocess.run(

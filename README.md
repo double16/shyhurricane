@@ -547,24 +547,11 @@ nuclei -proxy http://127.0.0.1:8010 -target https://example.com -j | curl http:/
 If a URL or domain isn't indexed, the 404 page will include links to URLs that have been indexed. A tool that spiders
 links may use this to find the indexed content.
 
-### Managed database networking
+### Managed databases
 
-Managed Qdrant and Neo4j prefer Docker's default bridge. If that bridge is absent or explicitly
-disabled, local native Linux Docker Engine installations automatically use host networking.
-Select a mode explicitly with:
-
-```shell
-uv run python3 mcp_service.py --data-dir ~/Data --managed-database-network host
-```
-
-The same option is available on graph maintenance commands. Host mode uses dynamically selected
-loopback listeners. Compose and external database endpoints retain their existing networking.
-Stop the service and recreate its managed database containers, preserving their storage directories,
-when changing network modes. See [configuration](docs/configuration.md) for the environment setting.
-
-ShyHurricane tests writes through managed Neo4j and Qdrant storage mounts before creating
-containers and uses the numeric user and group that pass. If a stopped container needs a
-different user, recreate the container while preserving its storage directory.
+Host launches run Neo4j and Qdrant as native processes with installations, configuration, and persistent stores
+under `--data-dir`. Set `NEO4J` or `QDRANT` to use an existing server for either database.
+See [native database setup](docs/neo4j-standalone.md) for platform support and requirements.
 
 Document embedding chunks are capped at 2,048 tokens, including special tokens, across
 providers. Smaller collection limits still apply. Tokenizer assets for the configured

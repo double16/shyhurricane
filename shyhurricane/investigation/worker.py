@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import multiprocessing
+import os
 import sqlite3
 import time
 
@@ -194,6 +195,6 @@ def investigation_worker(db, location, health_state, stop_event):
 
 def start_investigation_worker(db, location, health_state, stop_event):
     process = multiprocessing.Process(target=investigation_worker, args=(db, location, health_state, stop_event))
-    process._shyhurricane_monitor_process_group = True
+    process._shyhurricane_monitor_process_group = hasattr(os, "setsid")
     process.start()
     return process

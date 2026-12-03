@@ -83,6 +83,7 @@ def test_shutdown_logging_reenables_info_without_duplicate_output(monkeypatch, c
 async def service_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(service, "logger", logging.Logger("service-test"))
     monkeypatch.setenv("QDRANT", "db:6333")
+    monkeypatch.setenv("NEO4J", "bolt://graph:7687")
     monkeypatch.delenv("MCP_TRANSPORT", raising=False)
     monkeypatch.delenv("LOW_POWER", raising=False)
     monkeypatch.delenv("LOG_FILE", raising=False)

@@ -1,7 +1,6 @@
 import asyncio
 import json
 import sqlite3
-import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -50,100 +49,20 @@ def test_qdrant_persistence_overwrite_filter_and_hybrid_retrieval(tmp_path, monk
         store.close()
 
 
-def test_qdrant_docker_info_http_url():
-    info = db.QdrantDockerInfo("qdrant", "abc", "127.0.0.1", 6333, "127.0.0.1", 6334)
-
-    assert info.http_url == "http://127.0.0.1:6333"
 
 
-def test_run_wraps_subprocess_run(monkeypatch):
-    calls = []
-
-    def run(cmd, check, stdout, stderr, text):
-        calls.append((cmd, check, stdout, stderr, text))
-        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-
-    monkeypatch.setattr(db.subprocess, "run", run)
-
-    result = db._run(["docker", "ps"], check=False)
-
-    assert result.stdout == "ok"
-    assert calls == [(["docker", "ps"], False, subprocess.PIPE, subprocess.PIPE, True)]
 
 
-def test_inspect_container_returns_none_on_failure_and_first_record(monkeypatch):
-    monkeypatch.setattr(db, "_run", lambda cmd, check=False: subprocess.CompletedProcess(cmd, 1, stdout=""))
-    assert db._inspect_container("missing") is None
-
-    monkeypatch.setattr(
-        db,
-        "_run",
-        lambda cmd, check=False: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"Id": "abc"}])),
-    )
-    assert db._inspect_container("qdrant") == {"Id": "abc"}
 
 
-def test_is_running_and_published_port_selection():
-    inspect = {
-        "State": {"Running": True},
-        "NetworkSettings": {
-            "Ports": {
-                "6333/tcp": [
-                    {"HostIp": "0.0.0.0", "HostPort": "1234"},
-                    {"HostIp": "127.0.0.1", "HostPort": "5678"},
-                ]
-            }
-        },
-    }
-
-    assert db._is_running(inspect) is True
-    assert db._get_published_port(inspect, "6333/tcp") == ("127.0.0.1", 5678)
 
 
-def test_get_published_port_errors_for_missing_binding_or_port():
-    with pytest.raises(RuntimeError, match="no published binding"):
-        db._get_published_port({"NetworkSettings": {"Ports": {}}}, "6333/tcp")
-
-    with pytest.raises(RuntimeError, match="missing HostPort"):
-        db._get_published_port({"NetworkSettings": {"Ports": {"6333/tcp": [{"HostIp": ""}]}}}, "6333/tcp")
 
 
-def test_qdrant_host_port_uses_cached_and_host_port(monkeypatch):
-    monkeypatch.setattr(db, "_QDRANT_ENDPOINTS", {})
-
-    assert db.qdrant_host_port("qdrant.local:6333") == ("qdrant.local", 6333)
-    assert db.qdrant_host_port("qdrant.local:6333") == ("qdrant.local", 6333)
 
 
-def test_qdrant_host_port_starts_docker_for_path(monkeypatch, tmp_path):
-    monkeypatch.setattr(db, "_QDRANT_ENDPOINTS", {})
-    monkeypatch.setattr(
-        db,
-        "_start_qdrant_docker",
-        lambda name, storage_dir: db.QdrantDockerInfo(name, "abc", "127.0.0.1", 1234, "127.0.0.1", 5678),
-    )
-
-    assert db.qdrant_host_port(str(tmp_path / "My DB!")) == ("127.0.0.1", 1234)
 
 
-def test_qdrant_connections_and_container_names_are_isolated_by_full_path(monkeypatch, tmp_path):
-    monkeypatch.setattr(db, "_QDRANT_ENDPOINTS", {})
-    calls = []
-
-    def start(name, storage_dir):
-        calls.append((name, storage_dir))
-        return db.QdrantDockerInfo(name, "abc", "127.0.0.1", 10000 + len(calls), "127.0.0.1", 6334)
-
-    monkeypatch.setattr(db, "_start_qdrant_docker", start)
-    first, second = (str(tmp_path / name / "qdrant") for name in ("one", "two"))
-    assert db.qdrant_host_port(first) == ("127.0.0.1", 10001)
-    assert db.qdrant_host_port(second) == ("127.0.0.1", 10002)
-    assert db.qdrant_host_port(first) == ("127.0.0.1", 10001)
-    assert db.qdrant_host_port("remote:6333") == ("remote", 6333)
-    assert db.qdrant_host_port("other:6334") == ("other", 6334)
-    assert len(calls) == 2
-    assert calls[0][0] != calls[1][0]
-    assert [call[1] for call in calls] == [first, second]
 
 
 @pytest.mark.asyncio
@@ -250,96 +169,14 @@ async def test_facets_have_request_and_total_deadlines(monkeypatch):
     assert deadlines == [10, 5, 5]
 
 
-def test_find_available_port_uses_requested_host_and_closes_socket(monkeypatch):
-    calls = []
-
-    class Socket:
-        def getsockname(self):
-            return ("127.0.0.1", 49201)
-
-        def close(self):
-            calls.append("closed")
-
-    def create_server(address):
-        calls.append(address)
-        return Socket()
-
-    monkeypatch.setattr(db.socket, "create_server", create_server)
-
-    assert db._find_available_port("127.0.0.1") == 49201
-    assert calls == [("127.0.0.1", 0), "closed"]
 
 
-def test_find_available_port_propagates_binding_errors(monkeypatch):
-    def create_server(address):
-        raise OSError("address unavailable")
-
-    monkeypatch.setattr(db.socket, "create_server", create_server)
-
-    with pytest.raises(OSError, match="address unavailable"):
-        db._find_available_port("127.0.0.1")
 
 
-def docker_inspect(container_id="abc", running=True):
-    return {
-        "Id": container_id,
-        "State": {"Running": running},
-        "NetworkSettings": {
-            "Ports": {
-                "6333/tcp": [{"HostIp": "127.0.0.1", "HostPort": "63330"}],
-                "6334/tcp": [{"HostIp": "127.0.0.1", "HostPort": "63340"}],
-            }
-        },
-    }
 
 
-def test_start_qdrant_docker_creates_starts_reuses_and_errors(monkeypatch, tmp_path):
-    commands = []
-    created_info = docker_inspect()
-    created_info["Mounts"] = [{"Source": str(tmp_path / "create"), "Destination": "/qdrant/storage"}]
-    started_info = docker_inspect()
-    started_info["Mounts"] = [{"Source": str(tmp_path / "start"), "Destination": "/qdrant/storage"}]
-    inspect_values = iter([None, created_info, {**started_info, "State": {"Running": False}}, started_info])
-
-    def inspect(name):
-        return next(inspect_values)
-
-    monkeypatch.setattr(db, "_inspect_container", inspect)
-    monkeypatch.setattr(db, "_run", lambda cmd, check=True: commands.append(cmd))
-    monkeypatch.setattr(db, "database_user", lambda *args, **kwargs: "501:0")
-    ports = iter([49201, 49201, 49202])
-    monkeypatch.setattr(db, "_find_available_port", lambda host: next(ports))
-
-    created = db._start_qdrant_docker(name="qdrant-test", storage_dir=str(tmp_path / "create"), pull=True)
-    started = db._start_qdrant_docker(name="qdrant-test", storage_dir=str(tmp_path / "start"))
-
-    assert created.http_port == 63330
-    assert started.grpc_port == 63340
-    assert ["docker", "pull", "qdrant/qdrant:v1"] in commands
-    assert any(cmd[:3] == ["docker", "run", "-d"] for cmd in commands)
-    create_command = next(cmd for cmd in commands if cmd[:3] == ["docker", "run", "-d"])
-    assert create_command[create_command.index("--user") + 1] == "501:0"
-    assert create_command[-1] == "qdrant/qdrant:v1"
-    assert "qdrant/qdrant:latest" not in create_command
-    assert "127.0.0.1:49201:6333" in create_command
-    assert "127.0.0.1:49202:6334" in create_command
-    assert ["docker", "start", "qdrant-test"] in commands
-
-    monkeypatch.setattr(db, "_inspect_container", lambda name: {"State": {"Running": True}})
-    with pytest.raises(RuntimeError, match="container Id"):
-        db._start_qdrant_docker(name="bad", storage_dir=str(tmp_path / "bad"))
 
 
-def test_qdrant_reused_container_requires_matching_mount(monkeypatch, tmp_path):
-    info = docker_inspect()
-    monkeypatch.setattr(db, "_inspect_container", lambda name: info)
-    with pytest.raises(RuntimeError, match="storage mount"):
-        db._start_qdrant_docker(storage_dir=str(tmp_path))
-    info["Mounts"] = [{"Destination": "/qdrant/storage", "Source": str(tmp_path / "elsewhere")}]
-    with pytest.raises(RuntimeError, match="storage mount"):
-        db._start_qdrant_docker(storage_dir=str(tmp_path))
-    info["Mounts"][0]["Source"] = str(tmp_path)
-    assert db._start_qdrant_docker(storage_dir=str(tmp_path)).http_port == 63330
 
 
 def test_create_qdrant_store_client_and_list_collections(monkeypatch):
@@ -521,37 +358,3 @@ async def test_facets_propagate_index_creation_failure():
     with pytest.raises(PermissionError, match="read only"):
         await db.get_domain_and_host_counts(client, 1)
     assert client.facet.await_count == 2
-
-
-@pytest.fixture(autouse=True)
-def managed_bridge_default(monkeypatch):
-    monkeypatch.setenv("MANAGED_DATABASE_NETWORK", "bridge")
-
-@pytest.mark.parametrize(
-    "responses, expected",
-    [
-        ([(0, "USER 7474:7474")], "7474:7474"),
-        ([(73, "USER 7474:7474\nFAILED /logs\nOWNER 501:0"), (0, "USER 501:0")], "501:0"),
-        ([(73, "USER 7474:7474\nFAILED /logs\nOWNER 7474:7474")], None),
-        ([(125, "")], None),
-    ],
-)
-def test_database_user_probe(monkeypatch, tmp_path, responses, expected):
-    outcomes = iter(responses)
-    commands = []
-
-    def run(command, **kwargs):
-        commands.append(command)
-        code, output = next(outcomes)
-        return subprocess.CompletedProcess(command, code, stdout=output, stderr="")
-
-    monkeypatch.setattr(db.subprocess, "run", run)
-    mounts = [(tmp_path, "/data"), (tmp_path / "logs", "/logs")]
-    if expected:
-        assert db.database_user("db:test", mounts, "neo4j") == expected
-        assert ":/logs:rw" in " ".join(commands[-1])
-        if expected == "501:0":
-            assert commands[-1][commands[-1].index("--user") + 1] == expected
-    else:
-        with pytest.raises(RuntimeError, match="permission probe failed|No writable container user"):
-            db.database_user("db:test", mounts, "neo4j")

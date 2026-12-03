@@ -6,7 +6,7 @@
 
 - Fetch explicitly declared Next.js chunks through background ingestion when open-world access is enabled.
 - Show the data directory beneath the dashboard configuration header, abbreviating the home directory as `~`.
-- Add managed database host networking and automatic fallback for disabled Docker bridges.
+- Run managed Neo4j and Qdrant as native processes on macOS, Linux, and Windows.
 - Show assessment title, aggregate health dot, and work status in interactive iTerm2 tabs.
 - Ingest Burp issues XML as findings and index complete evidence exchanges.
 - Accept optional structured finding metadata across HTTP, MCP, Opengrep, and Nuclei, expose stable

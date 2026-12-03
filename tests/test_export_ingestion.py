@@ -331,20 +331,7 @@ def test_endpoint_resolution(tmp_path, monkeypatch):
     monkeypatch.setenv("QDRANT", "remote:6333")
     assert ex.endpoint(tmp_path) == "http://remote:6333"
     monkeypatch.delenv("QDRANT")
-    inspected = {
-        "State": {"Running": True},
-        "NetworkSettings": {"Ports": {"6333/tcp": [{"HostIp": "::1", "HostPort": "1234"}]}},
-    }
-    runner = MagicMock(return_value=SimpleNamespace(stdout=json.dumps([inspected])))
-    monkeypatch.setattr(ex.subprocess, "run", runner)
-    assert ex.endpoint(tmp_path) == "http://[::1]:1234"
-    assert runner.call_args.args[0][:2] == ["docker", "inspect"]
-    inspected["NetworkSettings"]["Ports"]["6333/tcp"][0]["HostIp"] = "0.0.0.0"
-    runner.return_value.stdout = json.dumps([inspected])
-    assert ex.endpoint(tmp_path) == "http://127.0.0.1:1234"
-    inspected["State"]["Running"] = False
-    runner.return_value.stdout = json.dumps([inspected])
-    with pytest.raises(ValueError, match="stopped"):
+    with pytest.raises(ValueError, match="Set QDRANT"):
         ex.endpoint(tmp_path)
 
 
@@ -687,18 +674,3 @@ def test_recovery_preserves_structured_finding_metadata(run_export):
     code, output, _, _ = run_export({"finding": [p]})
     assert code == 0
     assert lines(output / "findings.jsonl")[0]["metadata"] == metadata
-
-
-def test_host_endpoint_is_read_without_starting_container(tmp_path, monkeypatch):
-    monkeypatch.delenv("QDRANT", raising=False)
-    info = {
-        "State": {"Running": True},
-        "HostConfig": {"NetworkMode": "host"},
-        "Config": {"Env": ["QDRANT__SERVICE__HTTP_PORT=12345"]},
-        "NetworkSettings": {"Ports": {}},
-    }
-    runner = MagicMock(return_value=SimpleNamespace(stdout=json.dumps([info])))
-    monkeypatch.setattr(ex.subprocess, "run", runner)
-    assert ex.endpoint(tmp_path) == "http://127.0.0.1:12345"
-    assert runner.call_count == 1
-    assert runner.call_args.args[0][:2] == ["docker", "inspect"]

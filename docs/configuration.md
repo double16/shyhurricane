@@ -29,8 +29,8 @@ uv run python mcp_service.py --data-dir /srv/shyhurricane
 
 ```text
 <data-dir>/
-  qdrant/                  Managed Qdrant storage
-  graph/                   Managed Neo4j storage, including graph/logs/
+  databases/qdrant/        Managed Qdrant installation, configuration, logs, and store
+  databases/neo4j/         Managed Neo4j installation, configuration, logs, and store
   queues/<queue-name>/     Persistent ingest, document, finding, and graph queues
   graph_state/             SQLite metadata, inline payloads, checkpoints, and packed payload segments
   logs/                    Diagnostic, indexing, and finding logs
@@ -44,7 +44,7 @@ uv run python mcp_service.py --data-dir /srv/shyhurricane
 | `DATA_DIR` | Detected default above | Application storage root; overridden by `--data-dir`; inherited as an absolute path by workers |
 | `XDG_STATE_HOME` | `~/.local/state` | Linux state-directory base when `/data` is absent; relative values are ignored |
 | `LOCALAPPDATA` | `~/AppData/Local` | Windows state-directory base when `/data` is absent |
-| `QDRANT` | Unset; `db:6333` in Compose | External Qdrant `host:port`; managed local storage uses `<data-dir>/qdrant` |
+| `QDRANT` | Unset; `db:6333` in Compose | External Qdrant `host:port`; managed local storage uses `<data-dir>/databases/qdrant` |
 | `QDRANT_ASYNC_TIMEOUT_SECONDS` | `30` | Positive integer transport timeout in seconds for raw async Qdrant clients, including MCP metadata reads; separate from the Haystack document-store timeout and 300-second predicate-query deadline |
 | `QDRANT_DOCUMENT_STORE_TIMEOUT_SECONDS` | `120` | Positive integer read/write inactivity timeout in seconds for Haystack Qdrant stores, including ingestion, findings, chunk writes, and duplicate-ID lookups; REST connection establishment is capped at 5 seconds |
 | `MCP_SESSION_VOLUME` | Unset; `mcp_session` in Compose | Compose compatibility override for the Docker session volume; local runs bind `<data-dir>/sessions` |
@@ -171,15 +171,7 @@ Graph storage settings complement the analyzer settings in the
 | `GRAPH_SQLITE_CACHE_KIB` | 65536 | SQLite page cache per graph write connection, in KiB (1–1048576). Separate from artifact retention; processes have separate caches. |
 | `GRAPH_ARTIFACT_CACHE_MAX_BYTES` | `268435456` | Non-negative compressed-content budget per assessment for recomputable graph caches; `0` disables retention. Captured evidence, retained analysis, and active checkpoints are excluded. Reclamation runs asynchronously in bounded batches. |
 
-## Managed database networking
+## Managed databases
 
-| Environment variable | Default | Description |
-|----------------------|---------|-------------|
-| `MANAGED_DATABASE_NETWORK` | `auto` | `auto`, `bridge`, or `host`; overridden by `--managed-database-network`. Applies to managed Qdrant and Neo4j and is inherited by workers. |
-
-Auto mode uses bridge unless Docker reports the default bridge absent or its interface configured
-as `none`. Host networking requires a local native Linux Docker Engine; remote engines and Docker
-Desktop are not supported by this option. Docker inspection errors do not trigger fallback.
-External database endpoints bypass this selection. Host listeners bind to loopback on available
-ports recorded in container configuration; published port mappings are not used.
-Existing containers are never automatically deleted to change networking modes.
+Managed database processes listen on loopback. See the [native database setup guide](neo4j-standalone.md)
+for platform support, storage locations, and external endpoints.

@@ -180,6 +180,13 @@ async def main():
         ))
     except ValueError as error:
         ap.error(str(error))
+    from shyhurricane.native_databases import native_databases
+
+    with native_databases(args.data_dir):
+        await serve(args, is_tty, logger)
+
+
+async def serve(args, is_tty, logger):
     server_context = await get_server_context()
 
     uv_server = None

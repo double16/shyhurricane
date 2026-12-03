@@ -90,10 +90,13 @@ def main():
     try:
         root = resolve_data_dir(args.data_dir)
         configure_data_dir(root)
-        db = qdrant_location(root)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print(f"Queued {backfill(db)} stored representations; unavailable original fields remain unknown.")
+    from shyhurricane.native_databases import native_databases
+
+    with native_databases(root, neo4j=False):
+        db = qdrant_location(root)
+        print(f"Queued {backfill(db)} stored representations; unavailable original fields remain unknown.")
 
 
 if __name__ == "__main__":

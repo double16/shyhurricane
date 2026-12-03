@@ -26,33 +26,6 @@ def test_connection_acquisition_budget_and_driver_reuse(monkeypatch):
     assert factory.call_args.kwargs["connection_timeout"] == 3
 
 
-def test_memory_defaults_overrides_and_container_reuse_warning(monkeypatch, tmp_path, caplog):
-    assert database.memory_environment() == [
-        "NEO4J_server_memory_heap_initial__size=1g",
-        "NEO4J_server_memory_heap_max__size=1g",
-        "NEO4J_server_memory_pagecache_size=1g",
-    ]
-    monkeypatch.setenv("NEO4J_HEAP_SIZE", "2G")
-    monkeypatch.setenv("NEO4J_PAGECACHE_SIZE", "512m")
-    monkeypatch.setenv("NEO4J_TRANSACTION_MEMORY_LIMIT", "1g")
-    environment = database.memory_environment()
-    assert "NEO4J_server_memory_heap_max__size=2G" in environment
-    assert "NEO4J_dbms_memory_transaction_total_max=1g" in environment
-    info = {
-        "Mounts": [{"Source": str(tmp_path), "Destination": "/data"}],
-        "State": {"Running": True},
-        "Config": {"Env": environment},
-    }
-    monkeypatch.setattr(database, "_inspect_container", lambda name: info)
-    monkeypatch.setattr(database, "managed_endpoint", lambda *args: ("127.0.0.1", 17687))
-    command = MagicMock()
-    monkeypatch.setattr(database, "_run", command)
-    assert resolve_uri(str(tmp_path)) == "bolt://127.0.0.1:17687"
-    assert "different memory settings" not in caplog.text
-    info["Config"]["Env"] = ["NEO4J_server_memory_heap_max__size=512m"]
-    resolve_uri(str(tmp_path))
-    assert "different memory settings" in caplog.text
-    command.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -71,33 +44,6 @@ def test_invalid_memory_configuration(name, value, monkeypatch):
         database.memory_environment()
 
 
-def test_managed_container_create_reuse_start_and_validate(monkeypatch, tmp_path):
-    storage = tmp_path / "graph"
-    info = {
-        "Mounts": [
-            {"Source": str(storage), "Destination": "/data"},
-            {"Source": str(storage / "logs"), "Destination": "/logs"},
-        ],
-        "State": {"Running": True},
-    }
-    monkeypatch.setattr(database, "database_user", lambda *args: "501:0")
-    monkeypatch.setattr("shyhurricane.db.database_user", lambda *args, **kwargs: "501:0")
-    commands = []
-    inspections = iter([None, info, info, {**info, "State": {"Running": False}}, info, None, None])
-    monkeypatch.setattr(database, "_inspect_container", lambda name: next(inspections))
-    monkeypatch.setattr(database, "_find_available_port", lambda host: 12345)
-    monkeypatch.setattr(database, "managed_endpoint", lambda info, port, setting: ("127.0.0.1", 12345))
-    monkeypatch.setattr(database, "_run", lambda command: commands.append(command))
-    for _ in range(3):
-        assert resolve_uri(str(storage)) == "bolt://127.0.0.1:12345"
-    assert any(command[1] == "start" for command in commands)
-    assert "/data:rw" in " ".join(commands[0])
-    assert "NEO4J_server_memory_heap_initial__size=1g" in commands[0]
-    with pytest.raises(RuntimeError, match="inspect"):
-        resolve_uri(str(storage))
-    monkeypatch.setattr(database, "_inspect_container", lambda name: {"State": {"Running": True}})
-    with pytest.raises(RuntimeError, match="mount"):
-        resolve_uri(str(storage))
 
 
 @pytest.mark.parametrize("location", ["https://example.com", "bolt://user:secret@example.com", "bolt://"])
@@ -202,45 +148,3 @@ def test_budget_read_metadata_and_cancellation_termination(monkeypatch):
     session.run.return_value = []
     store.terminate_read(request.request_id)
     assert "SHOW TRANSACTIONS" in str(session.run.call_args.args[0])
-
-
-@pytest.fixture(autouse=True)
-def managed_bridge_default(monkeypatch):
-    monkeypatch.setenv("MANAGED_DATABASE_NETWORK", "bridge")
-
-
-def test_managed_host_create_reuse_and_restart(monkeypatch, tmp_path):
-    monkeypatch.setattr(database, "managed_network", lambda: "host")
-    monkeypatch.setattr(database, "_find_available_port", lambda host: 12345)
-    commands = []
-    monkeypatch.setattr(database, "database_user", lambda *args: "501:0")
-    monkeypatch.setattr("shyhurricane.db.database_user", lambda *args, **kwargs: "501:0")
-    environment = database.memory_environment() + [
-        "NEO4J_server_bolt_listen__address=127.0.0.1:12345",
-    ]
-    info = {
-        "HostConfig": {"NetworkMode": "host"},
-        "Mounts": [
-            {"Source": str(tmp_path), "Destination": "/data"},
-            {"Source": str(tmp_path / "logs"), "Destination": "/logs"},
-        ],
-        "Config": {"Env": environment},
-        "State": {"Running": True},
-    }
-    inspections = iter([None, info, info, {**info, "State": {"Running": False}}, info])
-    monkeypatch.setattr(database, "_inspect_container", lambda name: next(inspections))
-    monkeypatch.setattr(database, "_run", lambda command: commands.append(command))
-    ready = MagicMock()
-    monkeypatch.setattr(database, "wait_host_listener", ready)
-    for _ in range(3):
-        assert resolve_uri(str(tmp_path)) == "bolt://127.0.0.1:12345"
-    command = commands[0]
-    assert command[command.index("--user") + 1] == "501:0"
-    assert command[command.index("--network") + 1] == "host"
-    assert "-p" not in command
-    assert "NEO4J_server_default__listen__address=127.0.0.1" in command
-    assert "NEO4J_server_bolt_advertised__address=127.0.0.1:12345" in command
-    assert "NEO4J_server_http_enabled=false" in command
-    assert "NEO4J_server_https_enabled=false" in command
-    assert ready.call_count == 3
-    assert commands[1][1] == "start"
