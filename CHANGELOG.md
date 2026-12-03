@@ -58,6 +58,8 @@
 
 ### Fixes
 
+- Update managed neo4j from 2026.10.0 to 2026.10.2.
+
 - Validate query expansion as structured JSON and load static patterns from editable YAML assets.
 - Validate model-generated JSON against task schemas and bound output generation, with cached
   compatibility fallback for providers that reject structured outputs.
