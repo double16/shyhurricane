@@ -26,37 +26,27 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-NEO4J_VERSION = "2026.10.0"
-QDRANT_VERSION = "1.20.2"
 _windows_job_handle = None
-NEO4J_DIGESTS = {
-    "unix.tar.gz": "36f68f8af6ab86f29b2ebe46361f50fc9be68076156623e86d1e12b801169d6d",
-    "windows.zip": "3afef638787e4434ff6b0f90fc3f497b6a69772756a034a681a7e11f420d272f",
-}
-QDRANT_ASSETS = {
-    ("Darwin", "arm64"): ("aarch64-apple-darwin.tar.gz",
-                          "385b244e6283968b2be926358541b5bc19b9ada7ea9586e900684388bc912d5f"),
-    ("Darwin", "x86_64"): ("x86_64-apple-darwin.tar.gz",
-                           "73a6538ccccb892ec2c6fa3431faf1e73fba7eb2179079adbd0c65ae4c55bf6a"),
-    ("Linux", "arm64"): ("aarch64-unknown-linux-musl.tar.gz",
-                         "c0c16a08440213b89facfbd2dd3cf4cd6fa222c1260b057a0ea77b41a75774c0"),
-    ("Linux", "x86_64"): ("x86_64-unknown-linux-musl.tar.gz",
-                          "7c3e956b97830a9faa6391540330380c2fa4aa2f92df99bd8d1880a703b922af"),
-    ("Windows", "x86_64"): ("x86_64-pc-windows-msvc.zip",
-                            "7a5290b9ef1b204b250a1626ddafec580647ba3cc62ba1630b3a8efdc2718b32"),
-}
+RELEASES = json.loads(Path(__file__).with_name("managed_database_releases.json").read_text(encoding="utf-8"))
+QDRANT_ASSETS = {('Darwin', 'arm64'): 'aarch64-apple-darwin.tar.gz',
+    ('Darwin', 'x86_64'): 'x86_64-apple-darwin.tar.gz',
+    ('Linux', 'arm64'): 'aarch64-unknown-linux-musl.tar.gz',
+    ('Linux', 'x86_64'): 'x86_64-unknown-linux-musl.tar.gz',
+    ('Windows', 'x86_64'): 'x86_64-pc-windows-msvc.zip'}
 
 
 def release(database, system, machine):
     arch = {"amd64": "x86_64", "aarch64": "arm64"}.get(machine.lower(), machine.lower())
     if (system, arch) not in QDRANT_ASSETS:
         raise ValueError(f"Unsupported native database platform {system}/{machine}. Configure {database.upper()}.")
+    version = RELEASES[database]["version"]
     if database == "neo4j":
         suffix = "windows.zip" if system == "Windows" else "unix.tar.gz"
-        name = f"neo4j-community-{NEO4J_VERSION}-{suffix}"
-        return NEO4J_VERSION, f"https://dist.neo4j.org/{name}", NEO4J_DIGESTS[suffix]
-    suffix, digest = QDRANT_ASSETS[system, arch]
-    return QDRANT_VERSION, f"https://github.com/qdrant/qdrant/releases/download/v{QDRANT_VERSION}/qdrant-{suffix}", digest
+        url = f"https://dist.neo4j.org/neo4j-community-{version}-{suffix}"
+    else:
+        suffix = QDRANT_ASSETS[system, arch]
+        url = f"https://github.com/qdrant/qdrant/releases/download/v{version}/qdrant-{suffix}"
+    return version, url, RELEASES[database]["sha256"][suffix]
 
 
 def install(directory, database, system, machine, *, progress=logger.info):

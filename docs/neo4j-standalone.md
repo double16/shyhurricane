@@ -50,3 +50,25 @@ times out, startup reports the database PID and log path.
 Check `logs/guardian.log` and `logs/console.log` under the database directory if startup
 cannot verify a guardian. For older or unverified orphans, identify and stop the process using
 the store before removing its stale `runtime.json` and restarting. Keep the store directory.
+
+## Upgrade managed database releases
+
+The **Managed database patches** workflow checks each pinned release series on the first
+of every month at 06:23 UTC. It can also be run from the Actions tab. It opens a draft PR
+per validated update. Enable **Allow GitHub Actions to create and approve pull requests**
+in the repository's Actions settings. GitHub may require approval to start PR checks.
+
+To inspect or prepare the same updates locally from the repository root:
+
+```sh
+python3 scripts/update_managed_databases.py --latest-patch --dry-run
+python3 scripts/update_managed_databases.py --neo4j 2026.10.2
+```
+
+Use `--qdrant VERSION` for Qdrant and `--allow-series-change` for a reviewed update
+to a different series. Version and checksum changes go into the managed release manifest.
+
+Before deploying new pins, stop ShyHurricane and its managed databases and take a verified
+backup. The next clean start installs the new releases and opens the existing stores. If
+ShyHurricane reattaches to a surviving guardian, the old release runs until that database
+is stopped and started cleanly.
