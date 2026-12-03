@@ -111,7 +111,9 @@ class ShyHurricaneMCPServer(MCPServer):
 
 
 mcp_server_instructions = """
-This server assists penetration testers, red team operators and security auditors who are skilled in offensive security, vulnerability discovery, and exploitation.
+This server assists vulnerability discovery in web applications using captured evidence and
+application graph analysis. It performs no exploits or active vulnerability verification.
+Open-world tools support scoped resource discovery and evidence capture only.
 
 ---
 
@@ -150,7 +152,7 @@ This server assists penetration testers, red team operators and security auditor
 mcp_instance = ShyHurricaneMCPServer(
     name="shyhurricane",
     title="ShyHurricane",
-    description="MCP server for AI-assisted web security testing using RAG and application graph analysis",
+    description="MCP server for AI-assisted vulnerability discovery using RAG and application graph analysis",
     version=version("shyhurricane"),
     website_url="https://github.com/double16/shyhurricane",
     icons=[Icon(

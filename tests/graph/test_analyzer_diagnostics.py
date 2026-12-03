@@ -56,10 +56,13 @@ def test_runner_failure_context_and_propagation(kind, monkeypatch, caplog):
 
 def test_runner_success_has_no_failure_diagnostic(monkeypatch, caplog):
     def success(*args, **kwargs):
-        assert kwargs["capture_output"] and kwargs["check"]
+        assert kwargs["stdout"] and kwargs["check"]
         assert kwargs["timeout"] == 240
-        return subprocess.CompletedProcess(args[0], 0, stdout='{"nodes": []}')
+        kwargs["stdout"].write(b'{"type": "nodes", "data": {"id": "n1"}}\n')
+        return subprocess.CompletedProcess(args[0], 0)
 
     monkeypatch.setattr("shyhurricane.graph.extract.subprocess.run", success)
-    assert run_javascript("", "a.js") == {"nodes": []}
+    result = run_javascript("", "a.js")
+    assert list(result.get("nodes")) == [{"id": "n1"}]
     assert "JavaScript analyzer" not in caplog.text
+    result.close()

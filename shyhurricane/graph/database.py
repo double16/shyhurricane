@@ -16,6 +16,8 @@ from shyhurricane.db import (
     _inspect_container,
     _is_running,
     _run,
+    check_database_restart,
+    database_user,
     managed_endpoint,
     managed_network,
     validate_network,
@@ -26,7 +28,7 @@ from shyhurricane.graph.config import graph_timeouts
 from shyhurricane.graph.statistics import summarize_captures
 
 logger = logging.getLogger(__name__)
-IMAGE = "neo4j:2026.09.0-community"
+IMAGE = "neo4j:2026.10.0-community"
 
 
 def memory_environment() -> list[str]:
@@ -80,7 +82,10 @@ def resolve_uri(location: str) -> str:
     if info is not None:
         validate_network(info, mode)
     environment = memory_environment()
+    mounts = [(storage, "/data"), (storage / "logs", "/logs")]
     if info is None:
+        (storage / "logs").mkdir(exist_ok=True)
+        user = database_user(IMAGE, mounts, "neo4j")
         port = _find_available_port("127.0.0.1")
         network_args = ["-p", f"127.0.0.1:{port}:7687"]
         if mode == "host":
@@ -102,6 +107,7 @@ def resolve_uri(location: str) -> str:
                 "--name",
                 name,
                 *network_args,
+                "--user", user,
                 "-v",
                 f"{storage}:/data:rw",
                 "-v",
@@ -114,6 +120,7 @@ def resolve_uri(location: str) -> str:
         )
         info = _inspect_container(name)
     elif not _is_running(info):
+        check_database_restart(name, info, IMAGE, mounts, "neo4j")
         _run(["docker", "start", name])
         info = _inspect_container(name)
     if not info:

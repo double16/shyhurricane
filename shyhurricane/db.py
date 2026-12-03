@@ -4,10 +4,12 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncGenerator, List, Optional, Sequence, Tuple
@@ -42,6 +44,84 @@ class QdrantDockerInfo:
 
 def _run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def database_user(image, mounts, default_user="", *, allow_retry=True):
+    """Find a container identity that can write through every database mount."""
+    script = """
+        printf 'USER %s:%s\n' "$(id -u)" "$(id -g)"
+        failed=0
+        for mount do
+            path="$mount/$PROBE"
+            if mkdir "$path"; then
+                if mkdir "$path/child" &&
+                   printf x > "$path/child/file" &&
+                   printf y >> "$path/child/file"; then
+                    :
+                else
+                    failed=1
+                    echo "FAILED $mount"
+                    stat -c 'OWNER %u:%g' "$path/child" "$path" 2>/dev/null
+                fi
+                rm -rf -- "$path" || [ "$failed" = 1 ] || exit 74
+            else
+                failed=1
+                echo "FAILED $mount"
+                stat -c 'OWNER %u:%g' "$mount"
+            fi
+        done
+        [ "$failed" = 0 ] || exit 73
+    """
+    candidates = [default_user]
+    failures = []
+    while candidates:
+        user = candidates.pop(0)
+        probe = f".shyhurricane-permission-{uuid.uuid4().hex}"
+        cmd = ["docker", "run", "--rm", "--name", probe[1:], "--network", "none", "--entrypoint", "/bin/sh",
+               "-e", f"PROBE={probe}"]
+        if user:
+            cmd.extend(["--user", user])
+        for source, destination in mounts:
+            cmd.extend(["-v", f"{source}:{destination}:rw"])
+        cmd.extend([image, "-c", script, "permission-probe", *(destination for _, destination in mounts)])
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                subprocess.run(["docker", "rm", "-f", probe[1:]], capture_output=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                logger.warning("Could not stop timed-out Docker permission probe %s", probe[1:])
+            raise RuntimeError(f"Docker permission probe timed out for {image}") from exc
+        finally:
+            for source, _ in mounts:
+                try:
+                    shutil.rmtree(source / probe)
+                except FileNotFoundError:
+                    pass
+        identity = re.search(r"^USER (\d+:\d+)$", result.stdout, re.MULTILINE)
+        if result.returncode == 0 and identity:
+            return identity[1]
+        if result.returncode != 73 or identity is None:
+            raise RuntimeError(f"Docker permission probe failed for {image}: {result.stderr.strip()}")
+        failures.append(f"{identity[1]}: {', '.join(re.findall(r'^FAILED (.+)$', result.stdout, re.MULTILINE))}")
+        if allow_retry:
+            attempted = {failure.split(": ", 1)[0] for failure in failures}
+            for owner in re.findall(r"^OWNER (\d+:\d+)$", result.stdout, re.MULTILINE):
+                if owner not in attempted and owner not in candidates:
+                    candidates.append(owner)
+    raise RuntimeError(f"No writable container user for {image} on {mounts}: {'; '.join(failures)}")
+
+
+def check_database_restart(name, info, image, mounts, default_user=""):
+    """Validate a stopped container before reusing its immutable runtime user."""
+    actual = {(mount.get("Source"), mount.get("Destination")) for mount in info.get("Mounts", [])}
+    if any((str(source), destination) not in actual for source, destination in mounts):
+        raise RuntimeError(f"Managed database {name} storage mounts do not match {mounts}")
+    config = info.get("Config", {})
+    try:
+        database_user(config.get("Image", image), mounts, config.get("User") or default_user, allow_retry=False)
+    except RuntimeError as exc:
+        raise RuntimeError(f"Cannot restart {name}: {exc}. Recreate the container preserving {mounts}.") from exc
 
 
 def _inspect_container(name: str) -> Optional[dict]:
@@ -184,7 +264,9 @@ def _start_qdrant_docker(
     inspect = _inspect_container(name)
     if inspect is not None:
         validate_network(inspect, mode)
+    mounts = [(storage, "/qdrant/storage")]
     if inspect is None:
+        user = database_user(image, mounts)
         http_host_port = _find_available_port(host_bind)
         grpc_host_port = _find_available_port(host_bind)
         while grpc_host_port == http_host_port:
@@ -205,6 +287,7 @@ def _start_qdrant_docker(
                 "--name",
                 name,
                 *network_args,
+                "--user", user,
                 "-v",
                 f"{str(storage)}:/qdrant/storage:rw",
                 image,
@@ -216,6 +299,7 @@ def _start_qdrant_docker(
             raise RuntimeError("Failed to inspect container after creation")
     else:
         if not _is_running(inspect):
+            check_database_restart(name, inspect, image, mounts)
             _run(["docker", "start", name], check=True)
             inspect = _inspect_container(name)
             if inspect is None:

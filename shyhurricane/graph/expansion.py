@@ -88,20 +88,30 @@ class Expansions:
                 raw = self.artifacts.archive_analysis(
                     analysis_key, lambda: run_javascript(source["source"], source["filename"], "summary")
                 )
-                reference = self.connection.execute("SELECT path FROM captures WHERE id=?", (capture,)).fetchone()[0]
-                event = self.artifacts.read(reference)
-                analyzed = archive_ir(
-                    self.artifacts, event, event["data"]["url"], source["filename"], raw, contexts=source["contexts"]
-                )
-                with self.connection:
-                    self.connection.execute(
-                        "UPDATE graph_manifest_units SET "
-                        "discovery=(SELECT discovery FROM graph_manifest_units WHERE id=?),"
-                        "flow=(SELECT flow FROM graph_manifest_units WHERE id=?) WHERE id=?",
-                        (analyzed, analyzed, unit),
+                try:
+                    reference = self.connection.execute("SELECT path FROM captures WHERE id=?", (capture,)).fetchone()[0]
+                    event = self.artifacts.read(reference)
+                    analyzed = archive_ir(
+                        self.artifacts, event, event["data"]["url"], source["filename"], raw, contexts=source["contexts"]
                     )
-                self.artifacts.release_archive_analysis(analysis_key)
-                raw.update(filename=source["filename"], contexts=source["contexts"])
+                    with self.connection:
+                        self.connection.execute(
+                            "UPDATE graph_manifest_units SET "
+                            "discovery=(SELECT discovery FROM graph_manifest_units WHERE id=?),"
+                            "flow=(SELECT flow FROM graph_manifest_units WHERE id=?) WHERE id=?",
+                            (analyzed, analyzed, unit),
+                        )
+                    if hasattr(raw, "persist"):
+                        retained = self.artifacts.write(analysis_key, raw)
+                        original = raw
+                        raw = self.artifacts.read(retained)
+                        original.close()
+                    raw["filename"] = source["filename"]
+                    raw["contexts"] = source["contexts"]
+                    self.artifacts.release_archive_analysis(analysis_key)
+                finally:
+                    if hasattr(raw, "close"):
+                        raw.close()
             if len(raw.get("nodes", [])) > 4000 or len(raw.get("edges", [])) > 4000:
                 raise ValueError("Select an archived flow-shard or node-shard for bounded detail expansion")
             if markup_projection is not None:
