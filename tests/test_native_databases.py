@@ -358,3 +358,192 @@ def test_replace_unhealthy_guardian(monkeypatch, tmp_path):
         replacement, "127.0.0.1:6333", True,
     )
     rpc.assert_any_call(original, "replace")
+
+
+@pytest.mark.parametrize("outcome", ["status", "replace", "stop", "timeout", "invalid", "unauthenticated", "startup"])
+def test_guardian_requests_and_cleanup(monkeypatch, tmp_path, outcome):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    child = MagicMock(pid=99)
+    child.poll.side_effect = [None, 0, 0] if outcome != "startup" else [None]
+    listener = MagicMock()
+    server = MagicMock()
+    server.__enter__.return_value = listener
+    listener.getsockname.return_value = ("127.0.0.1", 12345)
+    connection = MagicMock()
+    listener.accept.side_effect = (
+        [TimeoutError] if outcome == "timeout" else [(connection, ("127.0.0.1", 54321))]
+    )
+    monkeypatch.setattr(native.socket, "socket", lambda: server)
+    monkeypatch.setattr(native.secrets, "token_hex", lambda size: "challenge")
+
+    def start(root, database, children, stopping):
+        children.append(child)
+        if outcome == "startup":
+            raise RuntimeError("startup failed")
+        return "127.0.0.1:6333"
+
+    def exchange(stream, token, message=None):
+        if message is not None:
+            return None
+        if outcome == "unauthenticated":
+            raise ValueError("bad authentication")
+        return ["wrong" if outcome == "invalid" else "challenge", "nonce", outcome]
+
+    monkeypatch.setattr(native, "start_database", start)
+    exchange_mock = MagicMock(side_effect=exchange)
+    monkeypatch.setattr(native, "exchange", exchange_mock)
+    stop = MagicMock()
+    if outcome == "replace":
+        stop.side_effect = native.subprocess.TimeoutExpired("qdrant", 20)
+    monkeypatch.setattr(native, "stop_process", stop)
+    if outcome == "startup":
+        with pytest.raises(RuntimeError, match="startup failed"):
+            native.guardian(tmp_path, "qdrant")
+        stop.assert_called_once_with(child)
+    else:
+        native.guardian(tmp_path, "qdrant")
+        if outcome == "replace":
+            stop.assert_called_once_with(child, force=False)
+            assert "did not stop" in exchange_mock.call_args.args[-1][1]["error"]
+        elif outcome == "stop":
+            stop.assert_called_once_with(child, force=True)
+        else:
+            stop.assert_not_called()
+        if outcome == "status":
+            assert exchange_mock.call_args.args[-1] == ["nonce", {"endpoint": "127.0.0.1:6333", "pid": 99}]
+    assert not (directory / "runtime.json").exists()
+
+
+def test_guardian_keeps_unresolved_record(tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    record = directory / "runtime.json"
+    record.write_text("{}")
+    with pytest.raises(RuntimeError, match="Unresolved database guardian"):
+        native.guardian(tmp_path, "qdrant")
+    assert record.read_text() == "{}"
+
+
+@pytest.mark.parametrize("response", ["success", "error", "wrong nonce"])
+def test_guardian_request_validates_response(monkeypatch, response):
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    monkeypatch.setattr(native.socket, "create_connection", MagicMock(return_value=connection))
+    monkeypatch.setattr(native.secrets, "token_hex", lambda size: "nonce")
+    reply = {"endpoint": "127.0.0.1:6333"} if response != "error" else {"error": "did not stop"}
+    exchange = MagicMock(side_effect=["challenge", None, ["wrong" if response == "wrong nonce" else "nonce", reply]])
+    monkeypatch.setattr(native, "exchange", exchange)
+    if response == "success":
+        assert native.guardian_request({"port": 111, "token": "secret"}, "status") == reply
+    elif response == "error":
+        with pytest.raises(RuntimeError, match="did not stop"):
+            native.guardian_request({"port": 111, "token": "secret"}, "replace")
+    else:
+        with pytest.raises(ValueError, match="Invalid database guardian response"):
+            native.guardian_request({"port": 111, "token": "secret"}, "status")
+
+
+@pytest.mark.parametrize("password", [None, "configured"])
+def test_neo4j_readiness_credentials(monkeypatch, password):
+    from neo4j import GraphDatabase
+
+    monkeypatch.setenv("NEO4J_USERNAME", "operator")
+    if password:
+        monkeypatch.setenv("NEO4J_PASSWORD", password)
+    else:
+        monkeypatch.delenv("NEO4J_PASSWORD", raising=False)
+    driver = MagicMock()
+    factory = MagicMock(return_value=driver)
+    monkeypatch.setattr(GraphDatabase, "driver", factory)
+    native.ready("neo4j", "bolt://127.0.0.1:7687")
+    assert factory.call_args.kwargs["auth"] == (("operator", password) if password else None)
+    driver.__enter__.return_value.execute_query.assert_called_once_with("RETURN 1", database_="neo4j")
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_neo4j_password_initialization_failure(monkeypatch, tmp_path, timed_out):
+    monkeypatch.setattr(native, "java_environment", lambda: {"NEO4J_PASSWORD": "private"})
+    (tmp_path / "logs").mkdir()
+    run = MagicMock()
+    if timed_out:
+        run.side_effect = native.subprocess.TimeoutExpired("neo4j-admin", 60)
+    else:
+        run.return_value.returncode = 1
+    monkeypatch.setattr(native.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="timed out" if timed_out else "initialization failed"):
+        native.neo4j_command(tmp_path, tmp_path, 7687, False)
+
+
+@pytest.mark.parametrize("failure", ["directory", "auth", "changed", "timeout"])
+def test_recovery_rejects_unverified_or_unavailable_guardian(monkeypatch, tmp_path, failure):
+    import json
+
+    from neo4j.exceptions import AuthError
+
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    record = {"version": 1, "directory": str(directory), "pid": 42, "created": 123}
+    if failure == "directory":
+        record["directory"] = str(tmp_path)
+    path.write_text(json.dumps(record))
+    monkeypatch.setattr(native.psutil, "Process", MagicMock(
+        return_value=MagicMock(create_time=MagicMock(return_value=123)),
+    ))
+    request = MagicMock(side_effect=[{"endpoint": "127.0.0.1:6333"}, {"endpoint": "127.0.0.1:6334"}])
+    monkeypatch.setattr(native, "guardian_request", request)
+    errors = {
+        "directory": (RuntimeError, "Cannot verify"),
+        "auth": (AuthError, "credentials"),
+        "changed": (RuntimeError, "process changed"),
+        "timeout": (RuntimeError, "did not release"),
+    }
+    probe = MagicMock()
+    if failure == "auth":
+        probe.side_effect = AuthError("credentials")
+    elif failure == "timeout":
+        probe.side_effect = OSError()
+        monkeypatch.setattr(native.time, "monotonic", MagicMock(side_effect=[0, 1, 6]))
+        monkeypatch.setattr(native.time, "sleep", MagicMock())
+    monkeypatch.setattr(native, "ready", probe)
+    error, message = errors[failure]
+    with pytest.raises(error, match=message):
+        native.recover_database(tmp_path, "qdrant", native.threading.Event())
+    assert path.exists()
+    assert [call.args[-1] for call in request.call_args_list] == {
+        "directory": [], "auth": ["status"], "changed": ["status", "status"], "timeout": ["status", "replace"],
+    }[failure]
+
+
+def test_recovery_waits_for_new_guardian_record(monkeypatch, tmp_path):
+    import json
+
+    directory = tmp_path / "databases" / "qdrant"
+    path = directory / "runtime.json"
+    monkeypatch.setattr(native, "install", MagicMock())
+    child = MagicMock(pid=42, poll=MagicMock(return_value=None))
+    monkeypatch.setattr(native.subprocess, "Popen", MagicMock(return_value=child))
+    request = MagicMock(side_effect=[ConnectionRefusedError(), {"endpoint": "127.0.0.1:6333"}])
+    monkeypatch.setattr(native, "guardian_request", request)
+    stopping = MagicMock(is_set=MagicMock(return_value=False))
+    stopping.wait.side_effect = lambda interval: path.write_text(json.dumps({"pid": 42}))
+    assert native.recover_database(tmp_path, "qdrant", stopping) == ({"pid": 42}, "127.0.0.1:6333", True)
+    assert stopping.wait.call_count == 2
+
+
+def test_recovery_stops_on_competing_guardian(monkeypatch, tmp_path):
+    path = tmp_path / "databases" / "qdrant" / "runtime.json"
+    monkeypatch.setattr(native, "install", MagicMock())
+
+    def spawn(*args, **kwargs):
+        path.write_text('{"pid": 43}')
+        return MagicMock(pid=42, poll=MagicMock(return_value=None))
+
+    monkeypatch.setattr(native.subprocess, "Popen", spawn)
+    request = MagicMock()
+    monkeypatch.setattr(native, "guardian_request", request)
+    with pytest.raises(RuntimeError, match="guardian did not start"):
+        native.recover_database(tmp_path, "qdrant", native.threading.Event())
+    request.assert_not_called()
+    assert path.exists()
