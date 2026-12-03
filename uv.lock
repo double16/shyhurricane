@@ -1112,16 +1112,16 @@ aiohttp = [
 
 [[package]]
 name = "google-genai-haystack"
-version = "7.2.2"
+version = "8.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "google-genai", extra = ["aiohttp"] },
     { name = "haystack-ai" },
     { name = "jsonref" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/15/c9/4062c1ba23a3a8c7d826ea4634e53200f1e951c6efe4f87c28ed83268dbc/google_genai_haystack-7.2.2.tar.gz", hash = "sha256:c200db0de4a4d72b42b6a5b2d30cca420f0132be920889803552c35c21aeacce", size = 885105, upload-time = "2026-11-17T15:53:37.798Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/ea/ef5d736030fd228f40c3b6c7a93fb0b016957b2c7a91e977d5241af30e5c/google_genai_haystack-8.0.0.tar.gz", hash = "sha256:921d1d99050c6367f4e265bed1c0ea6b101661b7b91f2170c2eadff052d997cf", size = 885186, upload-time = "2026-11-25T08:18:20.925Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/94/7d/fc7979987127f08d4dde2f0bae3db0f5946d35cdb7d88d237bd7201f2f7e/google_genai_haystack-7.2.2-py3-none-any.whl", hash = "sha256:30ef70342ebe712060fcd2f9901a2cea010afc58aeedb855ae589946c42eb932", size = 52214, upload-time = "2026-11-17T15:53:36.261Z" },
+    { url = "https://files.pythonhosted.org/packages/92/d4/f13f10a9d79ac4ed23cc0807a1f9eb884e2d99778f8076214f086c28cadd/google_genai_haystack-8.0.0-py3-none-any.whl", hash = "sha256:3c2b60bc03df670f90c8e7a3077f8421c95ceb374f8249167cce1d6cfde191ca", size = 52217, upload-time = "2026-11-25T08:18:19.736Z" },
 ]
 
 [[package]]
@@ -3970,7 +3970,7 @@ requires-dist = [
     { name = "einops", specifier = "~=0.8.1" },
     { name = "fastembed-haystack", specifier = ">=2.7,<3.1" },
     { name = "flake8", marker = "extra == 'dev'" },
-    { name = "google-genai-haystack", specifier = ">=7.0,<7.3" },
+    { name = "google-genai-haystack", specifier = ">=7.0,<8.1" },
     { name = "guppy3", specifier = ">=3.1.6,<3.3.0" },
     { name = "haystack-ai", specifier = ">=3.3,<3.5" },
     { name = "html5lib", specifier = "~=1.1" },
