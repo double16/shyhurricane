@@ -1,4 +1,5 @@
 import io
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -308,27 +309,102 @@ def test_guardian_authentication():
 
 
 def test_reattach_to_verified_guardian(monkeypatch, tmp_path):
-    import json
-
     directory = tmp_path / "databases" / "qdrant"
     directory.mkdir(parents=True)
     record = {"version": 1, "directory": str(directory), "pid": 42, "created": 123}
     (directory / "runtime.json").write_text(json.dumps(record))
     process = MagicMock()
     process.create_time.return_value = 123
+    process.cmdline.return_value = [
+        "/old/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant",
+    ]
     monkeypatch.setattr(native.psutil, "Process", lambda pid: process)
     status = {"endpoint": "127.0.0.1:6333", "pid": 43}
     monkeypatch.setattr(native, "guardian_request", MagicMock(return_value=status))
     monkeypatch.setattr(native, "ready", MagicMock())
     assert native.recover_database(tmp_path, "qdrant", native.threading.Event()) == (record, status["endpoint"], False)
-    process.create_time.return_value = 456
-    with pytest.raises(RuntimeError, match="Cannot verify qdrant guardian"):
-        native.recover_database(tmp_path, "qdrant", native.threading.Event())
+
+
+@pytest.mark.parametrize("identity", ["missing", "reused", "different command", "inaccessible"])
+@pytest.mark.parametrize("previous_boot", [True, False])
+def test_recovery_verifies_stale_guardian(monkeypatch, tmp_path, identity, previous_boot):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    original = {"version": 1, "directory": str(directory), "pid": 42, "created": 123}
+    replacement = {**original, "pid": 44, "created": 789}
+    path.write_text(json.dumps(original))
+    process = MagicMock()
+    process.create_time.return_value = 456 if identity == "reused" else 123
+    process.cmdline.return_value = [
+        "/old/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "neo4j",
+    ]
+    if identity == "inaccessible":
+        process.cmdline.side_effect = native.psutil.AccessDenied(42)
+    lookup = MagicMock(return_value=process)
+    if identity == "missing":
+        lookup.side_effect = native.psutil.NoSuchProcess(42)
+    monkeypatch.setattr(native.psutil, "Process", lookup)
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 300 if previous_boot else 100)
+    install = MagicMock()
+    monkeypatch.setattr(native, "install", install)
+    rpc = MagicMock(return_value={"endpoint": "127.0.0.1:6333"})
+    monkeypatch.setattr(native, "guardian_request", rpc)
+
+    def spawn(command, **kwargs):
+        assert command[1:] == ["-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant"]
+        assert not path.exists()
+        path.write_text(json.dumps(replacement))
+        return MagicMock(pid=44, poll=MagicMock(return_value=None))
+
+    launch = MagicMock(side_effect=spawn)
+    monkeypatch.setattr(native.subprocess, "Popen", launch)
+    if previous_boot:
+        assert native.recover_database(tmp_path, "qdrant", native.threading.Event()) == (
+            replacement, "127.0.0.1:6333", True,
+        )
+        rpc.assert_called_once_with(replacement, "status")
+    else:
+        with pytest.raises(RuntimeError, match="Cannot verify qdrant guardian"):
+            native.recover_database(tmp_path, "qdrant", native.threading.Event())
+        assert json.loads(path.read_text()) == original
+        rpc.assert_not_called()
+        install.assert_not_called()
+        launch.assert_not_called()
+
+
+@pytest.mark.parametrize("race", ["locked", "changed", "removed"])
+def test_stale_guardian_cleanup_respects_lock_and_record_changes(monkeypatch, tmp_path, race):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    record = {"version": 1, "directory": str(directory), "pid": 42, "created": 123}
+    path.write_text(json.dumps(record))
+    lock = native.portalocker.Lock(directory / "guardian.lock", timeout=0, fail_when_locked=True)
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 300)
+    command = ["/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant"]
+
+    def missing(pid):
+        if race == "changed":
+            path.write_text(json.dumps({**record, "pid": 44}))
+        elif race == "removed":
+            path.unlink()
+        raise native.psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(native.psutil, "Process", missing)
+    if race == "locked":
+        with lock, pytest.raises(RuntimeError, match="Cannot verify qdrant guardian"):
+            native.recover_database(tmp_path, "qdrant", native.threading.Event())
+        assert json.loads(path.read_text()) == record
+    elif race == "changed":
+        with pytest.raises(ValueError, match="record changed"):
+            native.recover_guardian_record(path, command)
+        assert json.loads(path.read_text())["pid"] == 44
+    else:
+        assert native.recover_guardian_record(path, command) is None
 
 
 def test_replace_unhealthy_guardian(monkeypatch, tmp_path):
-    import json
-
     directory = tmp_path / "databases" / "qdrant"
     directory.mkdir(parents=True)
     path = directory / "runtime.json"
@@ -337,6 +413,9 @@ def test_replace_unhealthy_guardian(monkeypatch, tmp_path):
     path.write_text(json.dumps(original))
     process = MagicMock()
     process.create_time.return_value = 123
+    process.cmdline.return_value = [
+        "/old/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant",
+    ]
     monkeypatch.setattr(native.psutil, "Process", lambda pid: process)
 
     def request(record, command):
@@ -475,10 +554,8 @@ def test_neo4j_password_initialization_failure(monkeypatch, tmp_path, timed_out)
         native.neo4j_command(tmp_path, tmp_path, 7687, False)
 
 
-@pytest.mark.parametrize("failure", ["directory", "auth", "changed", "timeout"])
+@pytest.mark.parametrize("failure", ["directory", "invalid pid", "rpc", "auth", "changed", "timeout"])
 def test_recovery_rejects_unverified_or_unavailable_guardian(monkeypatch, tmp_path, failure):
-    import json
-
     from neo4j.exceptions import AuthError
 
     directory = tmp_path / "databases" / "qdrant"
@@ -487,20 +564,31 @@ def test_recovery_rejects_unverified_or_unavailable_guardian(monkeypatch, tmp_pa
     record = {"version": 1, "directory": str(directory), "pid": 42, "created": 123}
     if failure == "directory":
         record["directory"] = str(tmp_path)
+    elif failure == "invalid pid":
+        record["pid"] = True
     path.write_text(json.dumps(record))
     monkeypatch.setattr(native.psutil, "Process", MagicMock(
-        return_value=MagicMock(create_time=MagicMock(return_value=123)),
+        return_value=MagicMock(
+            create_time=MagicMock(return_value=123),
+            cmdline=MagicMock(return_value=[
+                "/old/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant",
+            ]),
+        ),
     ))
     request = MagicMock(side_effect=[{"endpoint": "127.0.0.1:6333"}, {"endpoint": "127.0.0.1:6334"}])
     monkeypatch.setattr(native, "guardian_request", request)
     errors = {
         "directory": (RuntimeError, "Cannot verify"),
+        "invalid pid": (RuntimeError, "Cannot verify"),
+        "rpc": (RuntimeError, "Cannot verify"),
         "auth": (AuthError, "credentials"),
         "changed": (RuntimeError, "process changed"),
         "timeout": (RuntimeError, "did not release"),
     }
     probe = MagicMock()
-    if failure == "auth":
+    if failure == "rpc":
+        request.side_effect = ValueError("Invalid database guardian authentication")
+    elif failure == "auth":
         probe.side_effect = AuthError("credentials")
     elif failure == "timeout":
         probe.side_effect = OSError()
@@ -512,13 +600,12 @@ def test_recovery_rejects_unverified_or_unavailable_guardian(monkeypatch, tmp_pa
         native.recover_database(tmp_path, "qdrant", native.threading.Event())
     assert path.exists()
     assert [call.args[-1] for call in request.call_args_list] == {
-        "directory": [], "auth": ["status"], "changed": ["status", "status"], "timeout": ["status", "replace"],
+        "directory": [], "invalid pid": [], "rpc": ["status"], "auth": ["status"],
+        "changed": ["status", "status"], "timeout": ["status", "replace"],
     }[failure]
 
 
 def test_recovery_waits_for_new_guardian_record(monkeypatch, tmp_path):
-    import json
-
     directory = tmp_path / "databases" / "qdrant"
     path = directory / "runtime.json"
     monkeypatch.setattr(native, "install", MagicMock())
