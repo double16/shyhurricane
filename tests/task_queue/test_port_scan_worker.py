@@ -208,7 +208,7 @@ def test_do_port_scan_returns_stored_result_without_running(monkeypatch):
     assert result_queue.items[0].nmap_xml == "<stored/>"
 
 
-def test_do_port_scan_handles_failed_or_invalid_nmap(monkeypatch):
+def test_do_port_scan_queues_failure_on_nonzero_exit(monkeypatch):
     item = PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=True)
     result_queue = ResultQueue()
 
@@ -216,11 +216,44 @@ def test_do_port_scan_handles_failed_or_invalid_nmap(monkeypatch):
     monkeypatch.setattr(worker.tempfile, "TemporaryFile", lambda mode: TemporaryFile("<not-xml"))
     monkeypatch.setattr(worker.subprocess, "Popen", lambda *args, **kwargs: FakeProc(1))
     _do_port_scan(result_queue, item, Store(), Embedder(), Store(), Embedder())
-    assert result_queue.items == []
 
+    assert len(result_queue.items) == 1
+    failure = result_queue.items[0]
+    assert failure.context_id == "ctx"
+    assert failure.targets == ["127.0.0.1"]
+    assert failure.ports == ["80"]
+    assert failure.results == []
+    assert failure.nmap_xml == ""
+    assert failure.has_more is False
+    assert "exit code 1" in failure.error
+
+
+def test_do_port_scan_queues_failure_on_invalid_xml(monkeypatch):
+    item = PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=True)
+    result_queue = ResultQueue()
+
+    monkeypatch.setattr(worker.shutil, "which", lambda name: "/usr/bin/nmap")
+    monkeypatch.setattr(worker.tempfile, "TemporaryFile", lambda mode: TemporaryFile("<not-xml"))
     monkeypatch.setattr(worker.subprocess, "Popen", lambda *args, **kwargs: FakeProc(0))
     _do_port_scan(result_queue, item, Store(), Embedder(), Store(), Embedder())
-    assert result_queue.items == []
+
+    assert len(result_queue.items) == 1
+    assert result_queue.items[0].results == []
+    assert "invalid" in result_queue.items[0].error.lower()
+
+
+def test_do_port_scan_failure_preserves_has_more_for_initial_phase(monkeypatch):
+    item = PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=True)
+    result_queue = ResultQueue()
+
+    monkeypatch.setattr(worker.shutil, "which", lambda name: "/usr/bin/nmap")
+    monkeypatch.setattr(worker.tempfile, "TemporaryFile", lambda mode: TemporaryFile("<not-xml"))
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *args, **kwargs: FakeProc(1))
+    _do_port_scan(result_queue, item, Store(), Embedder(), Store(), Embedder(), has_more=True)
+
+    assert len(result_queue.items) == 1
+    assert result_queue.items[0].has_more is True
+    assert result_queue.items[0].error
 
 
 def test_port_scan_worker_runs_top_ports_first_when_many_ports(monkeypatch):

@@ -58,6 +58,9 @@
 
 ### Fixes
 
+- Report port-scan failures promptly: nmap exit failures and unparseable XML now queue a `PortScanResults`
+  carrying an `error` instead of leaving callers waiting for the full timeout; the tool returns
+  `scan_complete=true` with the failure surfaced.
 - Fix Burp Logger++ CSV ingestion dropping or mis-parsing rows: default missing timestamps to ingestion
   time instead of crashing the batch, honor plain-text method columns, parse base64 responses after plain
   request headers, and stop later header columns overwriting response headers.

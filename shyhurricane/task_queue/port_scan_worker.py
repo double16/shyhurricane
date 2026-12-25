@@ -68,6 +68,21 @@ def port_scan_worker(ctx: PortScanContext, item: PortScanQueueItem, result_queue
     _do_port_scan(result_queue, item, nmap_store, nmap_embedder, portscan_store, portscan_embedder, False, item.retry)
 
 
+def _queue_failure(result_queue, item, runtime_ts, has_more, error) -> None:
+    """Terminate the caller's wait with an explicit failure instead of silence."""
+    result_queue.put_nowait(PortScanResults(
+        context_id=item.context_id,
+        results=[],
+        targets=item.targets,
+        ports=item.ports,
+        runtime_ts=runtime_ts,
+        nmap_xml="",
+        has_more=has_more,
+        error=error,
+        timestamp=time.time(),
+    ))
+
+
 def _do_port_scan(
         result_queue: Queue[PortScanResults],
         item: PortScanQueueItem,
@@ -126,6 +141,8 @@ def _do_port_scan(
         if return_code != 0:
             logger.error("Port scan for %s returned exit code %d: %s", item.targets, return_code,
                          ' '.join(final_command))
+            _queue_failure(result_queue, item, runtime_ts, has_more,
+                           f"Port scan for {item.targets} returned exit code {return_code}")
             return None
 
         logger.info("Port scan for %s completed", item.targets)
@@ -134,6 +151,8 @@ def _do_port_scan(
             tree = ET.parse(output_file)
         except ET.ParseError:
             logger.error("nmap findings corrupt")
+            _queue_failure(result_queue, item, runtime_ts, has_more,
+                           f"Port scan for {item.targets} produced invalid nmap XML")
             return None
 
     # remove elements we don't care about to keep the content size reasonable

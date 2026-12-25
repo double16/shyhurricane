@@ -269,6 +269,9 @@ class PortScanResults(BaseModel):
     runtime_ts: float = Field(description="When the scan was run")
     nmap_xml: str = Field(description="NMAP XML output")
     has_more: bool = Field(False, description="Whether there are more results")
+    error: Optional[str] = Field(
+        None, description="Scan failure description; set when the scan finished without results"
+    )
     timestamp: float = Field(description="The time when these results were created")
 
     def is_expired(self) -> bool:

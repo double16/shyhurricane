@@ -53,7 +53,7 @@ class ServerContext:
         self.stores = {"nmap": object(), "portscan": object()}
 
 
-def scan_result(context_id="ctx-1", targets=None, has_more=False):
+def scan_result(context_id="ctx-1", targets=None, has_more=False, error=None):
     return PortScanResults(
         context_id=context_id,
         results=[],
@@ -62,6 +62,7 @@ def scan_result(context_id="ctx-1", targets=None, has_more=False):
         runtime_ts=1.0,
         nmap_xml="<nmaprun/>",
         has_more=has_more,
+        error=error,
         timestamp=time.time(),
     )
 
@@ -128,6 +129,34 @@ async def test_port_scan_queues_work_and_returns_matching_result(monkeypatch):
     assert result.nmap_xml is None
     assert result.nmap_xml_page_token is not None
     assert result.scan_complete
+
+
+@pytest.mark.asyncio
+async def test_port_scan_reports_failure_without_waiting_for_timeout(monkeypatch):
+    ctx = ServerContext([scan_result(error="Port scan for ['example.com'] returned exit code 1")])
+    patch_context(monkeypatch, ctx)
+
+    result = await port_scan.port_scan(Ctx(), hostnames="example.com", ports=[80], timeout_seconds=30)
+
+    assert result.instructions == port_scan.port_scan_instructions_failed
+    assert result.scan_complete is True
+    assert result.results == []
+    assert result.error == "Port scan for ['example.com'] returned exit code 1"
+
+
+@pytest.mark.asyncio
+async def test_port_scan_initial_phase_failure_waits_for_final_failure(monkeypatch):
+    ctx = ServerContext([
+        scan_result(has_more=True, error="initial scan failed"),
+        scan_result(error="final scan failed"),
+    ])
+    patch_context(monkeypatch, ctx)
+
+    result = await port_scan.port_scan(Ctx(), hostnames="example.com", ports=[80], timeout_seconds=30)
+
+    assert result.instructions == port_scan.port_scan_instructions_failed
+    assert result.scan_complete is True
+    assert result.error == "final scan failed"
 
 
 @pytest.mark.asyncio
