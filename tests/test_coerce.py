@@ -68,6 +68,9 @@ class CoerceToDictTests(unittest.TestCase):
         # value check
         self.assertEqual({"a": 1, "b": 2}, coerce_to_dict(data))
 
+    def test_malformed_json_fallback_strips_quotes_from_keys(self):
+        self.assertEqual({"a": "1", "b": "2"}, coerce_to_dict('{"a": 1, "b": 2'))
+
     def test_json_object_string_is_parsed(self):
         s = '{"a": 1, "b": 2}'
         # Intended behavior: JSON object becomes dict

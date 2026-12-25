@@ -534,6 +534,152 @@ async def test_handle_h2_connection_returns_500_on_store_error():
     assert writer.transport.data
 
 
+async def run_connect(proxy, target, inner_request, store_lookup=None):
+    """Drive ReplayProxy.handle for a CONNECT with a patched TLS upgrade."""
+    async def fake_upgrade(reader, writer, ctx):
+        inner = asyncio.StreamReader()
+        inner.feed_data(inner_request)
+        inner.feed_eof()
+        return inner, writer, "http/1.1"
+
+    original = srv.ReplayProxy.upgrade_to_tls
+    srv.ReplayProxy.upgrade_to_tls = staticmethod(fake_upgrade)
+    try:
+        reader = asyncio.StreamReader()
+        reader.feed_data(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+        reader.feed_eof()
+        writer = DummyWriter()
+        await proxy.handle(reader, writer)
+    finally:
+        srv.ReplayProxy.upgrade_to_tls = original
+    return writer
+
+
+@pytest.mark.asyncio
+async def test_connect_without_port_uses_host_and_keeps_inner_request():
+    minted = []
+
+    class FakeCA:
+        def mint_ctx_for_host(self, host):
+            minted.append(host)
+            return object()
+
+    store = DummyStore({("GET", "https://example.com/hello"): (200, {}, b"ok")})
+    writer = await run_connect(
+        srv.ReplayProxy(store, FakeCA()), "example.com",
+        b"GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n")
+
+    assert minted == ["example.com"]
+    assert b"HTTP/1.1 200 Connection Established" in writer.data
+    assert b"HTTP/1.1 200 OK" in writer.data
+    assert writer.closed is True
+
+
+@pytest.mark.asyncio
+async def test_connect_retains_port_for_inner_http11_lookup():
+    minted = []
+
+    class FakeCA:
+        def mint_ctx_for_host(self, host):
+            minted.append(host)
+            return object()
+
+    store = DummyStore({("GET", "https://example.com:8443/hello"): (200, {}, b"ported")})
+    writer = await run_connect(
+        srv.ReplayProxy(store, FakeCA()), "example.com:8443",
+        b"GET /hello HTTP/1.1\r\nHost: example.com:8443\r\n\r\n")
+
+    assert minted == ["example.com"]
+    assert b"ported" in writer.data
+
+
+@pytest.mark.asyncio
+async def test_connect_ipv6_authority_is_not_split_on_colons():
+    minted = []
+
+    class FakeCA:
+        def mint_ctx_for_host(self, host):
+            minted.append(host)
+            return object()
+
+    store = DummyStore({("GET", "https://[::1]:443/hello"): (200, {}, b"v6")})
+    writer = await run_connect(
+        srv.ReplayProxy(store, FakeCA()), "[::1]:443",
+        b"GET /hello HTTP/1.1\r\nHost: [::1]:443\r\n\r\n")
+
+    assert minted == ["::1"]
+    assert b"v6" in writer.data
+
+
+@pytest.mark.asyncio
+async def test_handle_plain_http_is_case_insensitive_for_host_and_scheme():
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"GET HTTP://example.com/hello HTTP/1.1\r\nhost: example.com\r\n\r\n")
+    reader.feed_eof()
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/hello"): (200, {}, b"upper")})
+
+    await srv.ReplayProxy(store, ca=object()).handle(reader, writer)
+
+    assert b"upper" in writer.data
+
+
+@pytest.mark.asyncio
+async def test_read_body_http11_is_case_insensitive():
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"body")
+    reader.feed_eof()
+    assert await srv.ReplayProxy.read_body_http11(reader, {"content-length": "4"}) == b"body"
+
+    chunked = asyncio.StreamReader()
+    chunked.feed_data(b"4\r\nWiki\r\n0\r\n\r\n")
+    chunked.feed_eof()
+    assert await srv.ReplayProxy.read_body_http11(chunked, {"transfer-encoding": "chunked"}) == b"Wiki"
+
+
+@pytest.mark.asyncio
+async def test_content_store_lookup_decodes_lowercase_transfer_encoding():
+    class Record:
+        payload = {
+            "content": base64.b64encode(b"raw").decode(),
+            "meta": {"response_headers": '{"content-transfer-encoding": "base64", "Content-Type": "text/plain"}',
+                     "status_code": 200},
+        }
+
+    class Client:
+        async def scroll(self, **kwargs):
+            return [Record()], None
+
+    result = await srv.ContentStore(Client()).lookup("https://example.com/")
+
+    assert result == (200, {"Content-Type": "text/plain"}, b"raw")
+
+
+@pytest.mark.asyncio
+async def test_content_store_lookup_keeps_body_when_base64_is_invalid():
+    class Record:
+        payload = {
+            "content": "not!!base64",
+            "meta": {"response_headers": '{"Content-Transfer-Encoding": "base64"}', "status_code": 200},
+        }
+
+    class Client:
+        async def scroll(self, **kwargs):
+            return [Record()], None
+
+    assert await srv.ContentStore(Client()).lookup("https://example.com/") == (200, {}, b"not!!base64")
+
+
+@pytest.mark.asyncio
+async def test_write_http11_response_does_not_drop_substring_header_names():
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (200, {"Content": "keep-me"}, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    assert b"Content: keep-me" in writer.data
+
+
 async def connect_tunnel(loop: asyncio.AbstractEventLoop, proxy_host, proxy_port, target_host, target_port, alpn=None):
     """
     Open TCP to proxy, send CONNECT, then upgrade this client-side connection to TLS

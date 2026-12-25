@@ -1,5 +1,6 @@
 import base64
 import csv
+import datetime
 import logging
 import re
 import sys
@@ -55,7 +56,7 @@ def http_csv_generator(iterable) -> Generator[IngestableRequestResponse, None, N
     for row in reader:
         time = None
         url = None
-        method = "GET"
+        method = None
         status_code = None
         request_headers = None
         request_body = None
@@ -91,7 +92,7 @@ def http_csv_generator(iterable) -> Generator[IngestableRequestResponse, None, N
                         continue
                 except Exception:
                     pass
-            if method is None and " " not in column and len(column) < 30 and column == column.upper():
+            if method is None and column.isalpha() and len(column) < 30 and column == column.upper():
                 method = column
                 continue
             if status_code is None and len(column) == 3:
@@ -109,7 +110,7 @@ def http_csv_generator(iterable) -> Generator[IngestableRequestResponse, None, N
                     if request_headers is None:
                         request_headers = headers
                         continue
-                    else:
+                    if response_headers is None:
                         response_headers = headers
                         continue
             except Exception:
@@ -119,8 +120,10 @@ def http_csv_generator(iterable) -> Generator[IngestableRequestResponse, None, N
                 try:
                     request_raw = base64.b64decode(column, validate=True).decode("utf-8")
                     parse_results = parse_http_request(request_raw)
-                    if parse_results and parse_results[0] and parse_results[1] and parse_results[2] and parse_results[
-                        3]:
+                    # A base64 response misparsed as a request yields "HTTP/1.1" as the
+                    # method and a reason phrase as the version; reject those shapes.
+                    if parse_results and parse_results[0] and parse_results[0].isalpha() and \
+                            parse_results[1] and parse_results[2].startswith("HTTP/") and parse_results[3]:
                         method, _, _, request_headers, request_body, *_ = parse_results
                         continue
                 except Exception:
@@ -141,11 +144,11 @@ def http_csv_generator(iterable) -> Generator[IngestableRequestResponse, None, N
                 except Exception:
                     pass
 
-        if url and method and request_headers and status_code and response_headers:
+        if url and request_headers and status_code and response_headers:
             yield IngestableRequestResponse(
-                timestamp=time,
+                timestamp=time or datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 url=url,
-                method=method,
+                method=method or "GET",
                 request_headers=request_headers,
                 request_body=request_body,
                 response_code=status_code,

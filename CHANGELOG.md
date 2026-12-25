@@ -58,6 +58,19 @@
 
 ### Fixes
 
+- Fix Burp Logger++ CSV ingestion dropping or mis-parsing rows: default missing timestamps to ingestion
+  time instead of crashing the batch, honor plain-text method columns, parse base64 responses after plain
+  request headers, and stop later header columns overwriting response headers.
+- Fix the replay proxy's CONNECT handling: accept port-less and IPv6 authorities, retain the port for
+  inner HTTP/1.1 lookups, close the writer when the tunnel fails, and match Host, scheme, and body
+  headers case-insensitively. Decode stored `Content-Transfer-Encoding: base64` bodies regardless of
+  header casing and keep the body when decoding fails.
+- Fix directory busting routing `FUZZY`/`FUZZER` user agents, URIs, and headers to ffuf, and emit exactly
+  one terminal result sentinel on early mitmdump exit and buster start failure.
+- Fix utility parsing: bracket IPv6 netlocs when userinfo precedes the address, raise `ValueError` (not
+  `KeyError`) for unknown timezone abbreviations, reject `query_to_netloc` hosts containing spaces or
+  extra colons, honor description meta priority and always extract it, require object containers in
+  Katana/HAR detectors, and strip quotes and braces from `coerce_to_dict` fallback keys.
 - Update managed qdrant from 1.20.2 to 1.20.3.
 - Update managed neo4j from 2026.10.0 to 2026.10.2.
 - Validate query expansion as structured JSON and load static patterns from editable YAML assets.

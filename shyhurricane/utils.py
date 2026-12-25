@@ -130,8 +130,8 @@ def urlparse_ext(url: str) -> ParseResult:
         port = SCHEME_TO_PORT.get(url_parsed.scheme, -1)
     if port < 0 or port > 65535:
         netloc = url_parsed.hostname
-    elif "://[" in url:
-        # IPv6 address
+    elif ":" in (url_parsed.hostname or ""):
+        # IPv6 address (bracketed in the URL even when userinfo precedes it)
         netloc = f"[{url_parsed.hostname}]:{port}"
     else:
         netloc = f"{url_parsed.hostname}:{port}"
@@ -279,9 +279,9 @@ def is_katana_jsonl(value: str):
     logger.debug("is_katana_jsonl: %s ... %s", value[0:64], value[-64:])
     try:
         data = json.loads(value)
-        if "request" not in data or "response" not in data or "timestamp" not in data:
+        if not isinstance(data, dict) or "request" not in data or "response" not in data or "timestamp" not in data:
             return False
-        if "endpoint" in data["request"]:
+        if isinstance(data["request"], dict) and "endpoint" in data["request"]:
             logger.debug("is_katana_jsonl: found")
             return True
         return False
@@ -294,9 +294,9 @@ def is_har_json(value: str):
     logger.debug("is_har_json: %s", value[0:128])
     try:
         data = json.loads(value)
-        if "log" not in data:
+        if not isinstance(data, dict) or "log" not in data:
             return False
-        return "entries" in data["log"]
+        return isinstance(data["log"], dict) and "entries" in data["log"]
     except Exception:
         return False
 
@@ -345,21 +345,18 @@ class BeautifulSoupExtractor:
                     title = tag['content'].strip()
                     break
 
-            # extract description
-        for meta in soup.find_all('meta'):
-            attrs = meta.attrs
-            meta_content = attrs.get('content', '')
-            if not meta_content:
-                continue
-
-            if attrs.get('name') == 'description':
-                description = meta_content.strip()
-            elif attrs.get('property') == 'og:description':
-                description = meta_content.strip()
-            elif attrs.get('name') == 'twitter:description':
-                description = meta_content.strip()
-            elif attrs.get('itemprop') == 'description':
-                description = meta_content.strip()
+        # extract description, in priority order
+        description_fallbacks = [
+            ('name', 'description'),
+            ('property', 'og:description'),
+            ('name', 'twitter:description'),
+            ('itemprop', 'description'),
+        ]
+        for attr, value in description_fallbacks:
+            tag = soup.find('meta', attrs={attr: value})
+            if tag and tag.get('content', ''):
+                description = tag['content'].strip()
+                break
 
         return title, description
 
@@ -387,7 +384,7 @@ def parse_to_iso8601(timestr: str) -> Tuple[str, float]:
 
     # Try format 1: "Sat Jul 19 08:23:11 CDT 2025"
     m1 = re.match(r"^(\w{3}) (\w{3}) (\d{1,2}) (\d{2}:\d{2}:\d{2}) (\w{3}) (\d{4})$", timestr)
-    if m1:
+    if m1 and m1.group(5) in tz_abbrev_to_iana:
         _, month, day, time_str, tz_abbrev, year = m1.groups()
         tz = ZoneInfo(tz_abbrev_to_iana[tz_abbrev])
         dt = datetime.datetime.strptime(f"{month} {day} {year} {time_str}", "%b %d %Y %H:%M:%S")
@@ -395,7 +392,7 @@ def parse_to_iso8601(timestr: str) -> Tuple[str, float]:
 
     # Try format 2: "Sat, 19 Jul 2025 13:23:10 GMT"
     m2 = re.match(r"^\w{3}, (\d{1,2}) (\w{3}) (\d{4}) (\d{2}:\d{2}:\d{2}) (\w{3})$", timestr)
-    if m2:
+    if m2 and m2.group(5) in tz_abbrev_to_iana:
         day, month, year, time_str, tz_abbrev = m2.groups()
         tz = ZoneInfo(tz_abbrev_to_iana[tz_abbrev])
         dt = datetime.datetime.strptime(f"{day} {month} {year} {time_str}", "%d %b %Y %H:%M:%S")
@@ -494,7 +491,15 @@ def query_to_netloc(query: str) -> Tuple[str | None, int | None]:
                 if query.startswith("[") and query.endswith("]"):
                     query = query[1:-1]
                 try:
-                    if validators.domain(query) == False and not ipaddress.ip_address(query):  # noqa: E712
+                    # IP literals (including unbracketed IPv6) pass; hostnames stay
+                    # lenient (underscores and dotted quads pass), but spaces and
+                    # other non-hostname characters reject.
+                    try:
+                        ipaddress.ip_address(query)
+                        is_ip = True
+                    except ValueError:
+                        is_ip = False
+                    if not is_ip and re.search(r"[^A-Za-z0-9._-]", query):
                         query = None
                     else:
                         port = int(port_str)
@@ -746,7 +751,7 @@ def coerce_to_dict(value: Any, kv_sep: Optional[str] = None, element_sep: Option
         for s_kv, s_el in [(kv_sep, element_sep), ("=", ","), (":", ",")]:
             if s_kv and s_el and s_kv in value:
                 return {
-                    k.strip(): v.strip()
+                    k.strip().strip("\"'{}"): v.strip().strip("\"'")
                     for part in value.split(s_el)
                     if part.strip() and s_kv in part
                     for k, v in [part.split(s_kv, 1)]

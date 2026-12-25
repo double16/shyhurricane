@@ -81,7 +81,7 @@ class InventoryPublisher:
         self.session = session
 
     def register_captures(self, captures):
-        records = [{**capture, **url_properties(capture["url"])} for capture in captures]
+        records = [{**capture, **url_properties(capture.get("url", ""))} for capture in captures]
         if not 1 <= len(records) <= 500:
             raise ValueError("Capture registration requires a bounded batch")
 
@@ -221,7 +221,8 @@ class InventoryPublisher:
                 raise InventoryConflict("Inventory revision has expired")
             tx.run(
                 "MERGE (p:GraphInventoryReadPin {id:$id}) "
-                "ON CREATE SET p.revision=$revision,p.expires=$expires",
+                "ON CREATE SET p.revision=$revision,p.expires=$expires "
+                "ON MATCH SET p.revision=$revision,p.expires=$expires",
                 id=key, revision=revision, expires=expires,
             ).consume()
         self.session.execute_write(pin)
