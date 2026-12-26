@@ -50,52 +50,55 @@ class ArtifactStore:
             raise ValueError("Unsupported graph storage version; use a fresh assessment directory")
         self.connection = sqlite3.connect(database, timeout=30, factory=Connection)
         try:
-            configure(self.connection)
+            # Serialize all schema DDL: concurrent openers on separate
+            # connections otherwise change the schema under each other and
+            # SQLite raises "database schema has changed".
             with self.lock("schema"):
+                configure(self.connection)
                 initialize(self.connection)
+                os.chmod(database, 0o600)
+                self.blobs = BlobStore(self.connection)
+                self.connection.execute("PRAGMA journal_mode=WAL")
+                self.connection.executescript(
+                    "CREATE TABLE IF NOT EXISTS captures (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "id TEXT NOT NULL UNIQUE,url TEXT,stamp REAL,path TEXT);"
+                    "CREATE INDEX IF NOT EXISTS capture_url ON captures(url, stamp);"
+                    "CREATE TABLE IF NOT EXISTS refs (url TEXT, capture_id TEXT, PRIMARY KEY(url,capture_id));"
+                    "CREATE TABLE IF NOT EXISTS graph_capture_metadata (capture_id TEXT PRIMARY KEY,method TEXT NOT NULL);"
+                    "CREATE TABLE IF NOT EXISTS analysis_policies (capture_id TEXT PRIMARY KEY, mode TEXT, "
+                    "completed_version INTEGER, completed_mode TEXT);"
+                    "CREATE TABLE IF NOT EXISTS graph_policy_revisions (capture_id TEXT,mode TEXT);"
+                    "CREATE INDEX IF NOT EXISTS graph_policy_capture ON graph_policy_revisions(capture_id);"
+                    "CREATE TRIGGER IF NOT EXISTS graph_policy_insert AFTER INSERT ON analysis_policies BEGIN "
+                    "INSERT INTO graph_policy_revisions VALUES (NEW.capture_id,NEW.mode); END;"
+                    "CREATE TRIGGER IF NOT EXISTS graph_policy_update AFTER UPDATE OF mode ON analysis_policies "
+                    "WHEN OLD.mode IS NOT NEW.mode BEGIN "
+                    "INSERT INTO graph_policy_revisions VALUES (NEW.capture_id,NEW.mode); END;"
+                    "CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, status TEXT, error TEXT);"
+                    "CREATE TABLE IF NOT EXISTS bodies (url TEXT, digest TEXT, path TEXT, PRIMARY KEY(url,digest));"
+                    "CREATE TABLE IF NOT EXISTS graph_retained_maps (key TEXT PRIMARY KEY,path TEXT NOT NULL);"
+                    "CREATE TABLE IF NOT EXISTS graph_reference_revisions (url TEXT,capture_id TEXT,epoch_id INTEGER,"
+                    "PRIMARY KEY(url,capture_id));"
+                )
+                self.reference_epoch = 0
+                self.manifest = ManifestStore(self.connection, self.root)
+                from shyhurricane.graph.expansion_jobs import initialize_jobs
+
+                initialize_jobs(self.connection)
+                for table in ("captures", "bodies", "graph_retained_maps"):
+                    owner_triggers(self.connection, table, "path")
+
+                if not self.connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='refs_capture_id'"
+                ).fetchone():
+                    started = time.monotonic()
+                    logger.info("Creating graph reference index in %s", self.root)
+                    with self.connection:
+                        self.connection.execute("CREATE INDEX IF NOT EXISTS refs_capture_id ON refs(capture_id,url)")
+                    logger.info("Created graph reference index in %.3f seconds", time.monotonic() - started)
         except BaseException:
             self.connection.close()
             raise
-        os.chmod(database, 0o600)
-        self.blobs = BlobStore(self.connection)
-        self.connection.execute("PRAGMA journal_mode=WAL")
-        self.connection.executescript(
-            "CREATE TABLE IF NOT EXISTS captures (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "id TEXT NOT NULL UNIQUE,url TEXT,stamp REAL,path TEXT);"
-            "CREATE INDEX IF NOT EXISTS capture_url ON captures(url, stamp);"
-            "CREATE TABLE IF NOT EXISTS refs (url TEXT, capture_id TEXT, PRIMARY KEY(url,capture_id));"
-            "CREATE TABLE IF NOT EXISTS graph_capture_metadata (capture_id TEXT PRIMARY KEY,method TEXT NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS analysis_policies (capture_id TEXT PRIMARY KEY, mode TEXT, "
-            "completed_version INTEGER, completed_mode TEXT);"
-            "CREATE TABLE IF NOT EXISTS graph_policy_revisions (capture_id TEXT,mode TEXT);"
-            "CREATE INDEX IF NOT EXISTS graph_policy_capture ON graph_policy_revisions(capture_id);"
-            "CREATE TRIGGER IF NOT EXISTS graph_policy_insert AFTER INSERT ON analysis_policies BEGIN "
-            "INSERT INTO graph_policy_revisions VALUES (NEW.capture_id,NEW.mode); END;"
-            "CREATE TRIGGER IF NOT EXISTS graph_policy_update AFTER UPDATE OF mode ON analysis_policies "
-            "WHEN OLD.mode IS NOT NEW.mode BEGIN "
-            "INSERT INTO graph_policy_revisions VALUES (NEW.capture_id,NEW.mode); END;"
-            "CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, status TEXT, error TEXT);"
-            "CREATE TABLE IF NOT EXISTS bodies (url TEXT, digest TEXT, path TEXT, PRIMARY KEY(url,digest));"
-            "CREATE TABLE IF NOT EXISTS graph_retained_maps (key TEXT PRIMARY KEY,path TEXT NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS graph_reference_revisions (url TEXT,capture_id TEXT,epoch_id INTEGER,"
-            "PRIMARY KEY(url,capture_id));"
-        )
-        self.reference_epoch = 0
-        self.manifest = ManifestStore(self.connection, self.root)
-        from shyhurricane.graph.expansion_jobs import initialize_jobs
-
-        initialize_jobs(self.connection)
-        for table in ("captures", "bodies", "graph_retained_maps"):
-            owner_triggers(self.connection, table, "path")
-
-        if not self.connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='refs_capture_id'"
-        ).fetchone():
-            started = time.monotonic()
-            logger.info("Creating graph reference index in %s", self.root)
-            with self.connection:
-                self.connection.execute("CREATE INDEX IF NOT EXISTS refs_capture_id ON refs(capture_id,url)")
-            logger.info("Created graph reference index in %.3f seconds", time.monotonic() - started)
 
     def read(self, reference, *, limit=None):
         if self.budget is not None:

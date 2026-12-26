@@ -58,6 +58,8 @@
 
 ### Fixes
 
+- Serialize all `ArtifactStore` schema DDL under the existing `schema` file lock so concurrent openers of
+  a fresh store no longer fail with `database schema has changed`.
 - Harden inventory registration and cleanup against concurrent publication: `register_capture` is now
   idempotent via MERGE, and cleanup marking retries transient write conflicts so a pin winning the race
   is re-checked instead of deleted. Fix the stale graph-analyzer NDJSON parsing in the Neo4j integration
