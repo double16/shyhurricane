@@ -84,6 +84,13 @@ def database():
 
     def clean():
         with store.connect().session(database="neo4j") as session:
+            # Epochs tests bind their artifact store via the inventory_dataset
+            # claim; reset it so each test gets its own assessment binding.
+            # Keep the inventory_schema marker: removing it would trip the
+            # fresh-store populated check on databases with prior captures.
+            session.run(
+                "MATCH (s:GraphState) WHERE s.id = 'inventory_dataset' DELETE s"
+            ).consume()
             while session.run(
                 "MATCH (n) WHERE n.url STARTS WITH $prefix WITH n LIMIT 100 DETACH DELETE n RETURN count(*) AS n",
                 prefix=PREFIX,
@@ -159,7 +166,9 @@ def test_400_captures_80_urls_drain_and_two_maintenance_cycles_stay_idle(databas
                 url=f"{PREFIX}{index % 80}", body=f'<a href="{PREFIX}{(index + 1) % 80}">{index}</a>',
             ))
             engine.accept(capture, index)
-        for _ in range(5000):
+        # Inventory and epoch steps interleave one obligation at a time; draining
+        # 400 captures takes roughly 5,600 steps, so keep headroom above that.
+        for _ in range(10000):
             if not engine.available():
                 break
             engine.step()

@@ -108,6 +108,18 @@ def test_validation_and_read_pin():
     assert "retired_revision" in visible_inventory()
 
 
+def test_register_capture_is_idempotent_and_merges_instead_of_creating():
+    obj, tx = publisher([None, {"revision": 4}, {"revision": 4}])
+    assert obj.register_capture({"id": "capture", "url": "https://example.com/"}) == 4
+    statements = [str(call.args[0]) for call in tx.run.call_args_list]
+    assert any("MERGE (c:GraphInventoryCapture" in statement for statement in statements)
+    assert not any("CREATE (c:GraphInventoryCapture)" in statement for statement in statements)
+
+    obj, tx = publisher([{"revision": 3}])
+    assert obj.register_capture({"id": "capture", "url": "https://example.com/"}) == 3
+    assert tx.run.call_count == 2
+
+
 def test_pin_updates_existing_pin_and_register_captures_tolerates_missing_url():
     obj, tx = publisher([{"revision": 3}])
     tx.run.return_value.single.side_effect = [None, None]

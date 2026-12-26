@@ -116,10 +116,13 @@ class InventoryPublisher:
                 "MATCH (s:GraphState {id:'publication_revision'}) SET s.value=s.value+1 RETURN s.value AS revision"
             ).single()["revision"]
             tx.run(
-                "CREATE (c:GraphInventoryCapture) SET c += $capture,c.registered_revision=$revision",
-                capture=capture, revision=revision,
+                "MERGE (c:GraphInventoryCapture {id:$id}) ON CREATE SET c += $capture,c.registered_revision=$revision",
+                id=capture["id"], capture=capture, revision=revision,
             ).consume()
-            return revision
+            return tx.run(
+                "MATCH (c:GraphInventoryCapture {id:$id}) RETURN c.registered_revision AS revision",
+                id=capture["id"],
+            ).single()["revision"]
         return self.session.execute_write(register)
 
     def begin(self, unit, generation, capture):

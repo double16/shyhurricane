@@ -58,6 +58,10 @@
 
 ### Fixes
 
+- Harden inventory registration and cleanup against concurrent publication: `register_capture` is now
+  idempotent via MERGE, and cleanup marking retries transient write conflicts so a pin winning the race
+  is re-checked instead of deleted. Fix the stale graph-analyzer NDJSON parsing in the Neo4j integration
+  test runner.
 - Report port-scan failures promptly: nmap exit failures and unparseable XML now queue a `PortScanResults`
   carrying an `error` instead of leaving callers waiting for the full timeout; the tool returns
   `scan_complete=true` with the failure surfaced.
