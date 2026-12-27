@@ -113,7 +113,8 @@ def test_do_busting_handles_mitmdump_immediate_exit_and_buster_start_failure(mon
     monkeypatch.setattr(worker.subprocess, "Popen", lambda *args, **kwargs: Proc(return_code=1))
     result_queue = Queue()
     _do_busting(Queue(), result_queue, DirBustingQueueItem("ctx", "https://example.com"))
-    assert result_queue.items == []
+    assert len(result_queue.items) == 1
+    assert result_queue.items[0].url is None
 
     calls = []
 
@@ -127,5 +128,5 @@ def test_do_busting_handles_mitmdump_immediate_exit_and_buster_start_failure(mon
     monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
     result_queue = Queue()
     _do_busting(Queue(), result_queue, DirBustingQueueItem("ctx", "https://example.com"))
+    assert len(result_queue.items) == 1
     assert result_queue.items[0].url is None
-    assert result_queue.items[1].url is None

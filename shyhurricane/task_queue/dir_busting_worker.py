@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 import uuid
 from multiprocessing import Queue
-from typing import Optional, List, Set
+from typing import List
 from urllib.parse import urlencode
 
 import persistqueue
@@ -32,29 +33,31 @@ def dir_busting_worker(
     )
 
 
+_FUZZ_TOKEN = re.compile(r"\bFUZZ\b")
+
+
+def _uses_ffuf(item: DirBustingQueueItem) -> bool:
+    """ffuf needs a standalone FUZZ placeholder; FUZZY/FUZZER must not route here."""
+    if item.uri and not item.uri.endswith("/FUZZ") and _FUZZ_TOKEN.search(item.uri):
+        return True
+    if item.user_agent and _FUZZ_TOKEN.search(item.user_agent):
+        return True
+    return bool(item.request_headers) and _FUZZ_TOKEN.search(json.dumps(item.request_headers)) is not None
+
+
 def _do_busting(
         ingest_queue: persistqueue.SQLiteAckQueue,
         result_queue: Queue[DirBustingResultItem],
         item: DirBustingQueueItem,
 ) -> None:
-    # replay_codes = {200, 201, 302, 400, 401, 402, 403, 405, 500}
-    replay_codes = set()  # default all codes
-    if item.ignored_response_codes:
-        replay_codes.intersection_update(item.ignored_response_codes)
-
-    if ("FUZZ" in item.uri and not item.uri.endswith("/FUZZ")) or (item.user_agent and "FUZZ" in item.user_agent) or (
-            item.request_headers and "FUZZ" in json.dumps(item.request_headers)):
-        buster_command = _build_ffuf_command(
-            item=item,
-            replay_codes=replay_codes,
-        )
+    # No --replay-codes restriction: feroxbuster replays every status-code match
+    # through mitmdump, which drops ignored_response_codes + 404 downstream.
+    if _uses_ffuf(item):
+        buster_command = _build_ffuf_command(item=item)
     else:
         if item.uri.endswith("/FUZZ"):
             item.uri = item.uri[:-4]
-        buster_command = _build_feroxbuster_command(
-            item=item,
-            replay_codes=replay_codes,
-        )
+        buster_command = _build_feroxbuster_command(item=item)
 
     mitmdump_command = ["timeout", "--kill-after=1m", "35m",
                         "/usr/local/bin/mitmdump_virtualenv.sh", "-q", "-p", "8080", "-s",
@@ -84,6 +87,8 @@ def _do_busting(
     try:
         mitmdump_return_code = mitmdump_proc.wait(timeout=2)
         logger.error("mitmdump for %s returned exit code %d", item.uri, mitmdump_return_code)
+        if result_queue:
+            result_queue.put_nowait(DirBustingResultItem(item.context_id, None))
         return None
     except subprocess.TimeoutExpired:
         # this is good
@@ -105,8 +110,7 @@ def _do_busting(
                 break
         if not buster_proc_succeed:
             logger.error("Dir busting for %s failed to start", item.uri)
-            if result_queue:
-                result_queue.put_nowait(DirBustingResultItem(item.context_id, None))
+            # The finally block emits the single terminal sentinel.
             return None
 
         logger.info("Dir busting for %s started", item.uri)
@@ -180,7 +184,6 @@ def _do_busting(
 
 def _build_feroxbuster_command(
         item: DirBustingQueueItem,
-        replay_codes: Optional[Set[str]] = None,
 ) -> List[str]:
     command = ["feroxbuster", "-u", item.uri, "--insecure", "--extract-links", "--threads", "5"]
 
@@ -232,15 +235,12 @@ def _build_feroxbuster_command(
             command.extend(["--data", post_data])
 
     command.extend(["--replay-proxy", "http://127.0.0.1:8080"])
-    if replay_codes:
-        command.extend(["--replay-codes", ",".join(map(str, replay_codes))])
 
     return command
 
 
 def _build_ffuf_command(
         item: DirBustingQueueItem,
-        replay_codes: Optional[Set[str]] = None,
 ) -> List[str]:
     command = ["ffuf", "-u", item.uri, "-ac", "-s", "-sf"]
 

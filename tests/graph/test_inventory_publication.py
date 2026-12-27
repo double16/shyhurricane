@@ -106,3 +106,27 @@ def test_validation_and_read_pin():
     assert first == obj.pin("token", 7, 100)
     assert tx.run.call_args.kwargs["revision"] == 7
     assert "retired_revision" in visible_inventory()
+
+
+def test_register_capture_is_idempotent_and_merges_instead_of_creating():
+    obj, tx = publisher([None, {"revision": 4}, {"revision": 4}])
+    assert obj.register_capture({"id": "capture", "url": "https://example.com/"}) == 4
+    statements = [str(call.args[0]) for call in tx.run.call_args_list]
+    assert any("MERGE (c:GraphInventoryCapture" in statement for statement in statements)
+    assert not any("CREATE (c:GraphInventoryCapture)" in statement for statement in statements)
+
+    obj, tx = publisher([{"revision": 3}])
+    assert obj.register_capture({"id": "capture", "url": "https://example.com/"}) == 3
+    assert tx.run.call_count == 2
+
+
+def test_pin_updates_existing_pin_and_register_captures_tolerates_missing_url():
+    obj, tx = publisher([{"revision": 3}])
+    tx.run.return_value.single.side_effect = [None, None]
+    obj.pin("token", 7, 100)
+    obj.pin("token", 9, 200)
+    pin_statements = [str(call.args[0]) for call in tx.run.call_args_list if "GraphInventoryReadPin" in str(call.args[0])]
+    assert any("ON MATCH SET" in statement for statement in pin_statements)
+
+    obj, tx = publisher([{"revision": 1}])
+    assert obj.register_captures([{"id": "capture"}]) == 1

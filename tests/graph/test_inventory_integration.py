@@ -23,6 +23,44 @@ pytestmark = pytest.mark.skipif(not os.environ.get("GRAPH_INVENTORY_TEST_URI"),
                                 reason="Requires a dedicated fresh inventory test Neo4j")
 
 
+def test_register_capture_is_idempotent_under_repeated_and_concurrent_calls(inventory_database):
+    import threading
+
+    prefix = uuid4().hex
+    capture = {"id": prefix + "capture", "url": "https://example.com/app.js",
+               "observed_at": 1, "method": "GET"}
+    with inventory_database.connect().session() as session:
+        initialize(session)
+        publisher = InventoryPublisher(session)
+        first = publisher.register_capture(capture)
+        assert publisher.register_capture(capture) == first
+        assert session.run(
+            "MATCH (c:GraphInventoryCapture {id:$id}) RETURN count(c) AS count", id=capture["id"]
+        ).single()["count"] == 1
+
+    results = []
+    errors = []
+
+    def call():
+        try:
+            with inventory_database.connect().session() as session:
+                results.append(InventoryPublisher(session).register_capture(capture))
+        except Exception as error:  # noqa: BLE001 - assert below
+            errors.append(error)
+
+    threads = [threading.Thread(target=call) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert set(results) == {first}
+    with inventory_database.connect().session() as session:
+        assert session.run(
+            "MATCH (c:GraphInventoryCapture {id:$id}) RETURN count(c) AS count", id=capture["id"]
+        ).single()["count"] == 1
+
+
 def test_remote_commit_recovery_and_atomic_visibility(tmp_path, inventory_database):
     driver = GraphDatabase.driver(os.environ["GRAPH_INVENTORY_TEST_URI"], auth=None)
     connection = sqlite3.connect(tmp_path / "outbox.sqlite")

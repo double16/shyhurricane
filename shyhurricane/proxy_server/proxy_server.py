@@ -78,12 +78,14 @@ class ContentStore:
 
         status = meta.get("status_code", self.default_status)
 
-        if headers.get("Content-Transfer-Encoding", "").lower() == "base64":
+        transfer_encoding = next(
+            (v for k, v in headers.items() if k.lower() == "content-transfer-encoding"), "")
+        if str(transfer_encoding).lower() == "base64":
             try:
                 body = base64.b64decode(body_text)
             except Exception:
-                body = b""
-            headers.pop("Content-Transfer-Encoding", None)
+                body = (body_text or "").encode("utf-8", errors="replace")
+            headers = {k: v for k, v in headers.items() if k.lower() != "content-transfer-encoding"}
         else:
             # FIXME: check encoding in Content-Type
             body = (body_text or "").encode("utf-8", errors="replace")
@@ -294,6 +296,15 @@ class QuietReaderProtocol(asyncio.StreamReaderProtocol):
         return False
 
 
+def split_authority(target: str) -> Tuple[str, str]:
+    """Split an authority-form target into (host, port), tolerating bare hosts and IPv6."""
+    if target.startswith("["):
+        host, _, rest = target[1:].partition("]")
+        return host, rest.removeprefix(":")
+    host, sep, port = target.partition(":")
+    return host, port if sep else ""
+
+
 class ReplayProxy:
     def __init__(self, store: ContentStore, ca: CertAuthority):
         self.store = store
@@ -338,7 +349,8 @@ class ReplayProxy:
     async def read_body_http11(reader: asyncio.StreamReader, headers: Dict[str, str]) -> bytes:
         # Drain body for POST/PUT. Nuclei typically uses Content-Length; handle chunked minimally.
         body = b""
-        te = headers.get("Transfer-Encoding", "").lower()
+        lowered = {k.lower(): v for k, v in headers.items()}
+        te = lowered.get("transfer-encoding", "").lower()
         if "chunked" in te:
             while True:
                 line = await ReplayProxy.read_line(reader)
@@ -358,7 +370,7 @@ class ReplayProxy:
                 _ = await ReplayProxy.read_line(reader)  # CRLF after chunk
         else:
             try:
-                clen = int(headers.get("Content-Length", "0"))
+                clen = int(lowered.get("content-length", "0"))
             except Exception:
                 clen = 0
             if clen > 0:
@@ -585,7 +597,7 @@ class ReplayProxy:
         sent = set()
         for k, v in hdrs.items():
             lk = k.lower()
-            if lk in HOP or lk in "content-encoding":
+            if lk in HOP:
                 continue
             if lk == "content-type":
                 sent.add(lk)
@@ -618,26 +630,28 @@ class ReplayProxy:
             method, target, _ = parts[0].upper(), parts[1], parts[2]
 
             if method == "CONNECT":
-                is_tls = True
                 _ = await ReplayProxy.read_headers(reader)  # drain CONNECT headers
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await ReplayProxy.drain_with_timeout(writer)
-                host, _sep, _port_s = target.partition(":") if ":" in target else target
+                host, _port = split_authority(target)
                 leaf_ctx = self.ca.mint_ctx_for_host(host)
                 tls_reader, tls_writer, alpn = await ReplayProxy.upgrade_to_tls(reader, writer, leaf_ctx)
+                is_tls = True
                 if alpn == "h2":
-                    await ReplayProxy.handle_h2_connection(tls_reader, tls_writer, host, self.store)
+                    await ReplayProxy.handle_h2_connection(tls_reader, tls_writer, target, self.store)
                 else:
-                    await ReplayProxy.handle_inner_http11(tls_reader, tls_writer, host, self.store)
+                    await ReplayProxy.handle_inner_http11(tls_reader, tls_writer, target, self.store)
                 return
 
             # Plain HTTP proxying (HTTP/1.1 absolute-form or origin-form with Host)
-            if target.startswith("http://") or target.startswith("https://"):
-                url = target
+            lowered_target = target.lower()
+            if lowered_target.startswith("http://") or lowered_target.startswith("https://"):
+                scheme, _, rest = target.partition("://")
+                url = f"{scheme.lower()}://{rest}"
                 headers = await ReplayProxy.read_headers(reader)
             else:
                 headers = await ReplayProxy.read_headers(reader)
-                host = headers.get("Host", "")
+                host = next((v for k, v in headers.items() if k.lower() == "host"), "")
                 url = f"http://{host}{target}"
 
             # Drain body for POST/PUT/PATCH over plain HTTP
