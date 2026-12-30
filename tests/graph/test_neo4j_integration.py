@@ -47,15 +47,23 @@ def neo4j():
 
 def runner(source, filename):
     analyzer = Path("src/docker/unix_command/graph-analysis/analyze.cjs").resolve()
-    return json.loads(
-        subprocess.run(
-            ["node", str(analyzer)],
-            input=json.dumps({"source": source, "filename": filename}),
-            text=True,
-            capture_output=True,
-            check=True,
-        ).stdout
-    )
+    output = subprocess.run(
+        ["node", str(analyzer)],
+        input=json.dumps({"source": source, "filename": filename}),
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+    data = {}
+    for line in output.strip().split("\n"):
+        item = json.loads(line)
+        kind = item["type"]
+        destination = data.setdefault("archive", {}) if kind.startswith("archive_") else data
+        if kind == "metadata":
+            destination.update(item["data"])
+        elif kind != "end":
+            destination.setdefault(kind, []).append(item["data"])
+    return data
 
 
 def test_latest_history_idempotency_and_reopen(neo4j, event):

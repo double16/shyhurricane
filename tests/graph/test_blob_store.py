@@ -389,7 +389,13 @@ def test_catalog_allocation_reduces_repeated_context_and_payload_data(storage, e
 
 
 def test_fresh_store_initialization_is_safe_for_concurrent_openers(graph_paths):
+    # Release every opener at once so schema DDL overlaps maximally; the
+    # schema file lock must serialize it or SQLite reports
+    # "database schema has changed".
+    start = threading.Barrier(16)
+
     def opener(index):
+        start.wait()
         store = ArtifactStore("db")
         try:
             assert store.connection.execute("PRAGMA user_version").fetchone() == (blob_store.VERSION,)
@@ -397,8 +403,8 @@ def test_fresh_store_initialization_is_safe_for_concurrent_openers(graph_paths):
         finally:
             store.close()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        assert len(set(executor.map(opener, range(8)))) == 8
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+        assert len(set(executor.map(opener, range(16)))) == 16
 
 
 def test_old_store_rejected_in_writable_and_readonly_modes(graph_paths):

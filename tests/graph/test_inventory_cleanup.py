@@ -130,6 +130,33 @@ def test_cleanup_releases_local_pins_only_after_remote_tombstone(tmp_path, monke
     assert tx.commit.call_count == (2 if deleted else 8)
 
 
+def test_cleanup_marking_retries_after_transient_conflict(tmp_path, monkeypatch):
+    import sqlite3
+
+    from neo4j.exceptions import Neo4jError
+
+    from shyhurricane.graph import inventory_cleanup
+
+    path = tmp_path / "artifacts.sqlite"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("CREATE TABLE graph_inventory_generations (id TEXT,state TEXT)")
+    monkeypatch.setattr(inventory_cleanup.time, "monotonic", lambda: 0)
+    store = MagicMock()
+    session = store.connect.return_value.session.return_value.__enter__.return_value
+    session.run.side_effect = [MagicMock(), [{"id": "old"}]]
+
+    conflict_tx = MagicMock()
+    conflict_tx.__enter__.return_value.run.side_effect = Neo4jError._hydrate_neo4j(
+        code="Neo.TransientError.Transaction.DeadlockDetected", message="write conflict")
+    good_tx = MagicMock()
+    good_tx.__enter__.return_value.run.return_value.single.return_value = None
+    session.begin_transaction.side_effect = [conflict_tx, good_tx]
+
+    cleanup = InventoryCleanup(store, path)
+    assert not cleanup.step(deadline=2)
+    assert session.begin_transaction.call_count == 2
+
+
 @pytest.mark.parametrize("expire_at", [3, 4])
 def test_cleanup_deadline_preserves_work_for_next_pass(tmp_path, monkeypatch, expire_at):
     from shyhurricane.graph import inventory_cleanup

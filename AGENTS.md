@@ -1,6 +1,9 @@
 ## Critical rules the agent must follow before doing anything
 - Read `README.md` and `CONTRIBUTING.md` before acting.
-- Update `CHANGELOG.md` for user-facing changes. Categorize using `### Features` and `### Fixes`.
+- Update `CHANGELOG.md` for user-facing changes. Categorize using `### Features` and `### Fixes`. Each entry should be
+  terse, describing at a high level the added feature or bug fixed. Implementation details should be avoided. Bug fixes
+  for features added without a release version (with no version heading above) should not be added, they are assumed
+  in the feature addition.
 
 ## Testing and contribution
 - Always write unit tests and check that they pass for new and changed business logic.

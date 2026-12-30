@@ -85,6 +85,66 @@ def test_soup_filter_path_and_encoding_helpers(monkeypatch, tmp_path):
     assert utils.b64(b"ok") == "b2s="
 
 
+def test_urlparse_ext_keeps_brackets_for_ipv6_with_userinfo():
+    parsed = utils.urlparse_ext("http://user@[::1]:8080/p")
+    assert parsed.netloc == "[::1]:8080"
+    assert parsed.hostname == "::1"
+    assert parsed.port == 8080
+
+
+def test_soup_extractor_prefers_name_description_over_lower_priority_metas():
+    html = """
+    <html><head>
+      <meta name="description" content="Plain desc">
+      <meta property="og:description" content="OG desc">
+      <meta name="twitter:description" content="Twitter desc">
+      <meta itemprop="description" content="itemprop desc">
+    </head></html>
+    """
+    assert utils.BeautifulSoupExtractor().extract(html)[1] == "Plain desc"
+
+
+def test_soup_extractor_extracts_description_when_title_present():
+    html = """
+    <html><head><title>Page title</title>
+      <meta name="description" content="Page desc">
+    </head></html>
+    """
+    assert utils.BeautifulSoupExtractor().extract(html) == ("Page title", "Page desc")
+
+
+def test_soup_extractor_uses_og_description_when_plain_description_absent():
+    html = """
+    <html><head>
+      <meta property="og:description" content="OG desc">
+      <meta name="twitter:description" content="Twitter desc">
+      <meta itemprop="description" content="itemprop desc">
+    </head></html>
+    """
+    assert utils.BeautifulSoupExtractor().extract(html)[1] == "OG desc"
+
+
+def test_parse_to_iso8601_unknown_timezone_abbreviation_raises_value_error():
+    with pytest.raises(ValueError):
+        utils.parse_to_iso8601("Sat Jul 19 08:23:11 XYZ 2025")
+    with pytest.raises(ValueError):
+        utils.parse_to_iso8601("Sat, 19 Jul 2025 13:23:10 XYZ")
+
+
+def test_query_to_netloc_rejects_hosts_with_spaces_or_extra_colons():
+    assert utils.query_to_netloc("not a host:80") == (None, None)
+    assert utils.query_to_netloc("example.com:80:90") == (None, None)
+    assert utils.query_to_netloc("bad_domain:80") == ("bad_domain", 80)
+
+
+def test_format_detectors_require_object_containers():
+    assert utils.is_katana_jsonl('{"request": "endpoint", "response": {}, "timestamp": "t"}') is False
+    assert utils.is_har_json('{"log": "entries"}') is False
+    assert utils.is_katana_jsonl(
+        '{"request": {"endpoint": "https://example.com/"}, "response": {}, "timestamp": "t"}') is True
+    assert utils.is_har_json('{"log": {"entries": []}}') is True
+
+
 def test_time_hosts_networks_stream_and_query_edges():
     assert utils.parse_to_iso8601("Sat Jul 19 08:23:11 CDT 2025")[0].endswith("-05:00")
     assert utils.parse_to_iso8601("Sat, 19 Jul 2025 13:23:10 GMT")[0].endswith("+00:00")

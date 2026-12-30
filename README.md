@@ -551,6 +551,7 @@ links may use this to find the indexed content.
 
 Host launches run Neo4j and Qdrant as native processes with installations, configuration, and persistent stores
 under `--data-dir`. Set `NEO4J` or `QDRANT` to use an existing server for either database.
+After a reboot, host launches can clear stale guardian state and reopen the existing stores.
 See [native database setup](docs/neo4j-standalone.md) for platform support and requirements.
 
 Document embedding chunks are capped at 2,048 tokens, including special tokens, across

@@ -46,6 +46,10 @@ port_scan_instructions_no_results = (
     port_scan_instructions + " No results are available yet; the scan is still running "
     "(scan_complete=false). Repeat port_scan with the same parameters to check progress."
 )
+port_scan_instructions_failed = (
+    port_scan_instructions + " The scan finished without results. See the error field for the "
+    "failure. Repeat port_scan with the same parameters to start a new scan."
+)
 
 
 class PortScanToolResult(BaseModel):
@@ -54,6 +58,7 @@ class PortScanToolResult(BaseModel):
     scan_complete: bool = Field(
         False, description="Whether the scan finished; independent of saved-page navigation"
     )
+    error: Optional[str] = Field(None, description="Scan failure description, when the scan finished without results")
     nmap_xml_page_token: str | None = None
     instructions: str = Field(description="The instructions for interpreting the results")
     hostnames: Optional[List[str]] = Field(description="The hostnames that were scanned")
@@ -223,7 +228,9 @@ async def port_scan(
             if not results.has_more:
                 break
 
-    if results:
+    if results and results.error and not results.has_more:
+        instructions = port_scan_instructions_failed
+    elif results:
         if results.has_more:
             instructions = port_scan_instructions_pending
         else:
@@ -240,8 +247,9 @@ async def port_scan(
         ports=ports_list,
         nmap_xml=None,
         nmap_xml_page_token=xml_token,
-        results=results.results if results else [],
+        results=results.results if results and not results.error else [],
         scan_complete=not results.has_more if results else False,
+        error=results.error if results else None,
     )
     logger.info("%s for %s", pending_results.instructions, port_scan_queue_item.targets)
     return pending_results

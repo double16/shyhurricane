@@ -370,23 +370,56 @@ def report_install_progress(message):
     print(json.dumps({"install_progress": message}), flush=True)
 
 
+def recover_guardian_record(path, command):
+    try:
+        contents = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    record = json.loads(contents)
+    if record["version"] != 1 or record["directory"] != str(path.parent):
+        raise ValueError("Guardian record does not match database directory")
+    pid, created = record["pid"], record["created"]
+    if type(pid) is not int or pid <= 0 or type(created) not in (int, float) or not 0 < created < float("inf"):
+        raise ValueError("Invalid guardian process identity")
+
+    try:
+        process = psutil.Process(pid)
+        if process.create_time() != created:
+            raise ValueError("Guardian PID was reused")
+        # A surviving guardian can still use the interpreter from before an upgrade.
+        if process.cmdline()[1:] != command[1:]:
+            raise ValueError("Guardian process command line does not match")
+    except (psutil.Error, ValueError):
+        # On the same boot a database child can outlive its guardian.
+        if created >= psutil.boot_time():
+            raise
+        with portalocker.Lock(path.with_name("guardian.lock"), timeout=0, fail_when_locked=True):
+            try:
+                current = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return None
+            if current != contents:
+                raise ValueError("Guardian record changed during recovery")
+            path.unlink()
+        logger.info("Removed stale database guardian record from a previous boot at %s", path)
+        return None
+    return record
+
+
 def recover_database(root, database, stopping):
     from neo4j.exceptions import AuthError
 
     directory = root / "databases" / database
     path = directory / "runtime.json"
     log = directory / "logs" / "guardian.log"
-    if path.exists():
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if record["version"] != 1 or record["directory"] != str(directory):
-                raise ValueError("Guardian record does not match database directory")
-            process = psutil.Process(record["pid"])
-            if process.create_time() != record["created"]:
-                raise ValueError("Guardian PID was reused")
+    command = [sys.executable, "-m", "shyhurricane.native_databases", "--guardian", str(root), database]
+    try:
+        record = recover_guardian_record(path, command)
+        if record is not None:
             status = guardian_request(record, "status")
-        except (OSError, ValueError, psutil.Error, KeyError, TypeError) as error:
-            raise RuntimeError(f"Cannot verify {database} guardian at {path}. See {log}") from error
+    except (OSError, ValueError, psutil.Error, KeyError, TypeError, portalocker.exceptions.LockException) as error:
+        raise RuntimeError(f"Cannot verify {database} guardian at {path}. See {log}") from error
+    if record is not None:
         try:
             ready(database, status["endpoint"])
         except AuthError:
@@ -407,7 +440,7 @@ def recover_database(root, database, stopping):
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("ab") as output:
         process = subprocess.Popen(
-            [sys.executable, "-m", "shyhurricane.native_databases", "--guardian", str(root), database],
+            command,
             stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )

@@ -1,7 +1,11 @@
 import pytest
 
 from shyhurricane.task_queue import DirBustingQueueItem
-from shyhurricane.task_queue.dir_busting_worker import _build_feroxbuster_command, _build_ffuf_command
+from shyhurricane.task_queue.dir_busting_worker import (
+    _build_feroxbuster_command,
+    _build_ffuf_command,
+    _uses_ffuf,
+)
 
 
 @pytest.mark.parametrize("rate", [None, 0, 1, 5])
@@ -37,7 +41,7 @@ def test_build_feroxbuster_command_includes_options_for_get_request():
         rate_limit_requests_per_second=5,
     )
 
-    command = _build_feroxbuster_command(item, replay_codes={200, 302})
+    command = _build_feroxbuster_command(item)
 
     assert command[:4] == ["feroxbuster", "-u", "https://example.com/", "--insecure"]
     assert "--scan-limit" in command
@@ -49,7 +53,8 @@ def test_build_feroxbuster_command_includes_options_for_get_request():
     assert "-H" in command
     assert "--cookies" in command
     assert "--query" in command
-    assert "--replay-codes" in command
+    # No --replay-codes: feroxbuster's default replays every status-code match.
+    assert "--replay-codes" not in command
 
 
 def test_build_feroxbuster_command_for_post_no_recursion_random_agent():
@@ -85,7 +90,7 @@ def test_build_ffuf_command_includes_fuzz_options():
         rate_limit_requests_per_second=10,
     )
 
-    command = _build_ffuf_command(item, replay_codes={200})
+    command = _build_ffuf_command(item)
 
     assert command[:5] == ["ffuf", "-u", "https://example.com/FUZZ", "-ac", "-s"]
     assert "-rate" in command
@@ -96,6 +101,22 @@ def test_build_ffuf_command_includes_fuzz_options():
     assert "-b" in command
     assert "-d" in command
     assert "-replay-proxy" in command
+
+
+@pytest.mark.parametrize("item_kwargs,expected", [
+    ({"uri": "https://example.com/FUZZ"}, False),
+    ({"uri": "https://example.com/dir/FUZZ/file"}, True),
+    ({"uri": "https://example.com/"}, False),
+    ({"uri": "https://example.com/FUZZY"}, False),
+    ({"uri": "https://example.com/FUZZER"}, False),
+    ({"uri": "https://example.com/", "user_agent": "Mozilla/5.0 FUZZ"}, True),
+    ({"uri": "https://example.com/", "user_agent": "Mozilla FUZZY"}, False),
+    ({"uri": "https://example.com/", "request_headers": {"X-Test": "FUZZ"}}, True),
+    ({"uri": "https://example.com/", "request_headers": {"X-Test": "FUZZY"}}, False),
+])
+def test_uses_ffuf_requires_a_standalone_fuzz_token(item_kwargs, expected):
+    item = DirBustingQueueItem("ctx", item_kwargs.pop("uri"), **item_kwargs)
+    assert _uses_ffuf(item) is expected
 
 
 def test_build_ffuf_command_uses_defaults_without_optional_filters():

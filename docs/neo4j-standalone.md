@@ -44,6 +44,11 @@ environment variables above before starting ShyHurricane.
 
 Each managed database runs under its own guardian. If ShyHurricane and its database supervisor
 both crash, the next launch can reconnect to a surviving guardian and reuse a healthy database.
+Startup checks the PID and process creation time in `runtime.json`, verifies the guardian command
+line for the selected data directory and database, and authenticates the guardian response.
+After a reboot, startup clears a record whose process identity fails validation and whose recorded
+creation time predates the current boot, provided it can acquire the guardian lock and the record
+is unchanged. The replacement guardian starts the database using the existing store.
 A verified database that fails readiness is stopped and started once. If graceful shutdown
 times out, startup reports the database PID and log path.
 

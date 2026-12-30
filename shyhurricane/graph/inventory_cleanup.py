@@ -8,6 +8,7 @@ from contextlib import closing
 from neo4j import Query, unit_of_work
 
 from shyhurricane.graph.performance import count, measured
+from shyhurricane.graph.retry_policy import transient_neo4j_error
 
 logger = logging.getLogger(__name__)
 
@@ -61,19 +62,30 @@ class InventoryCleanup:
             for candidate in candidates:
                 if time.monotonic() >= deadline:
                     return True
-                # Explicit transactions avoid managed retries extending the pass budget.
-                with session.begin_transaction(timeout=min(0.25, remaining())) as tx:
-                    tx.run(
-                        "MATCH (s:GraphState {id:'publication_revision'}) "
-                        "SET s.pin_lock=coalesce(s.pin_lock,0)+1"
-                    ).consume()
-                    row = tx.run(
-                        "MATCH (g:GraphInventoryGeneration {id:$id}) "
-                        "WHERE g.state='cleaning' OR (" + ELIGIBLE + ") "
-                        "SET g.state='cleaning' RETURN g.id AS id",
-                        id=candidate["id"], now=time.time(), before=time.time() - 300,
-                    ).single()
-                    tx.commit()
+                # Explicit transactions avoid managed retries extending the pass
+                # budget, but the pin_lock write serializes against pin(): a
+                # conflict means a pin won, so retry so eligibility is re-checked
+                # instead of deleting a pinned generation.
+                row = None
+                for _attempt in range(3):
+                    try:
+                        with session.begin_transaction(timeout=min(0.25, remaining())) as tx:
+                            tx.run(
+                                "MATCH (s:GraphState {id:'publication_revision'}) "
+                                "SET s.pin_lock=coalesce(s.pin_lock,0)+1"
+                            ).consume()
+                            row = tx.run(
+                                "MATCH (g:GraphInventoryGeneration {id:$id}) "
+                                "WHERE g.state='cleaning' OR (" + ELIGIBLE + ") "
+                                "SET g.state='cleaning' RETURN g.id AS id",
+                                id=candidate["id"], now=time.time(), before=time.time() - 300,
+                            ).single()
+                            tx.commit()
+                        break
+                    except Exception as error:
+                        if not transient_neo4j_error(error):
+                            raise
+                        row = None
                 if row:
                     generation = row["id"]
                     break
