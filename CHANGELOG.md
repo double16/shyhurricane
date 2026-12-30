@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Support Google GenAI Haystack 8.0 retry counting, where `max_retries` counts retries after the initial attempt.
 - Serialize all `ArtifactStore` schema DDL under the existing `schema` file lock so concurrent openers of
   a fresh store no longer fail with `database schema has changed`.
 - Harden inventory registration and cleanup against concurrent publication: `register_capture` is now

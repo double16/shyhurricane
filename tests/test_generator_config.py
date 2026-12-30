@@ -17,7 +17,7 @@ from shyhurricane.generator_config import ChatGeneratorCompatibilityWrapper, Gen
 
 
 @pytest.mark.parametrize("key_name", ["GOOGLE_API_KEY", "GEMINI_API_KEY"])
-@pytest.mark.parametrize("max_retries", [None, 3])
+@pytest.mark.parametrize("max_retries", [None, 0, 3])
 def test_google_client_is_lazy_and_preserves_credentials_retries_and_cleanup(monkeypatch, key_name, max_retries):
     module = importlib.import_module("haystack_integrations.common.google_genai.utils")
     client = Mock()
@@ -35,7 +35,8 @@ def test_google_client_is_lazy_and_preserves_credentials_retries_and_cleanup(mon
         factory.assert_called_once()
         assert factory.call_args.kwargs["api_key"] == "test-key"
         retry = factory.call_args.kwargs["http_options"].retry_options
-        assert retry.attempts == (10 if max_retries is None else max_retries)
+        # google-genai-haystack 8.0 counts max_retries after the initial attempt.
+        assert retry.attempts == (11 if max_retries is None else max_retries + 1)
         assert retry.exp_base is None  # Use the SDK default backoff.
     finally:
         wrapper.close()
