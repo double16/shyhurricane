@@ -1,11 +1,15 @@
 import io
 import importlib
+import subprocess
 import time
+from threading import Event
+
 from haystack import Document
 
 worker = importlib.import_module("shyhurricane.task_queue.port_scan_worker")
 from shyhurricane.task_queue.port_scan_worker import (
     NMAP_DOCUMENT_VERSION,
+    PORT_SCAN_TIMEOUT_SECONDS,
     PortScanContext,
     _do_port_scan,
     get_stored_port_scan_results,
@@ -92,7 +96,7 @@ def test_port_scan_worker_runs_single_scan_for_small_port_set(monkeypatch):
         portscan_embedder = Embedder()
 
     calls = []
-    monkeypatch.setattr(worker, "_do_port_scan", lambda *args: calls.append(args[1].ports))
+    monkeypatch.setattr(worker, "_do_port_scan", lambda *args, **kwargs: calls.append(args[1].ports))
 
     port_scan_worker(Ctx(), PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=False), ResultQueue())
 
@@ -130,11 +134,24 @@ def test_get_stored_port_scan_results_ignores_expired_or_uncovered_results():
 
 
 class FakeProc:
-    def __init__(self, return_code):
+    def __init__(self, return_code=0, raise_timeout=False):
         self.return_code = return_code
+        self.raise_timeout = raise_timeout
+        self.wait_timeouts = []
+        self.kill_calls = 0
+        self.terminate_calls = 0
 
-    def wait(self):
+    def wait(self, timeout=None):
+        self.wait_timeouts.append(timeout)
+        if self.raise_timeout:
+            raise subprocess.TimeoutExpired(["nmap"], timeout)
         return self.return_code
+
+    def kill(self):
+        self.kill_calls += 1
+
+    def terminate(self):
+        self.terminate_calls += 1
 
 
 class FileWithFileno(io.StringIO):
@@ -177,13 +194,22 @@ def test_do_port_scan_runs_nmap_parses_xml_writes_documents_and_queues_result(mo
     result_queue = ResultQueue()
     item = PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=True)
 
+    procs = []
+
+    def popen(*args, **kwargs):
+        proc = FakeProc(0)
+        procs.append(proc)
+        return proc
+
     monkeypatch.setattr(worker.shutil, "which", lambda name: "/usr/bin/nmap")
     monkeypatch.setattr(worker.tempfile, "TemporaryFile", lambda mode: TemporaryFile(NMAP_XML))
-    monkeypatch.setattr(worker.subprocess, "Popen", lambda *args, **kwargs: FakeProc(0))
+    monkeypatch.setattr(worker.subprocess, "Popen", popen)
     monkeypatch.setattr(worker, "safe_embedder", lambda embedder, docs: docs)
 
     _do_port_scan(result_queue, item, nmap_store, Embedder(), portscan_store, Embedder())
 
+    assert procs[0].wait_timeouts == [PORT_SCAN_TIMEOUT_SECONDS]
+    assert procs[0].kill_calls == 0
     result = result_queue.items[0]
     assert result.context_id == "ctx"
     assert result.results[0].ip_address == "127.0.0.1"
@@ -256,6 +282,92 @@ def test_do_port_scan_failure_preserves_has_more_for_initial_phase(monkeypatch):
     assert result_queue.items[0].error
 
 
+def test_do_port_scan_queues_failure_and_kills_process_on_timeout(monkeypatch):
+    item = PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=True)
+    result_queue = ResultQueue()
+    procs = []
+
+    def popen(*args, **kwargs):
+        proc = FakeProc(raise_timeout=True)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(worker.shutil, "which", lambda name: "/usr/bin/nmap")
+    monkeypatch.setattr(worker.tempfile, "TemporaryFile", lambda mode: TemporaryFile(NMAP_XML))
+    monkeypatch.setattr(worker.subprocess, "Popen", popen)
+
+    _do_port_scan(result_queue, item, Store(), Embedder(), Store(), Embedder(), has_more=True)
+
+    assert len(procs) == 1
+    assert procs[0].wait_timeouts == [PORT_SCAN_TIMEOUT_SECONDS]
+    assert procs[0].kill_calls == 1
+    assert procs[0].terminate_calls == 0
+    assert len(result_queue.items) == 1
+    failure = result_queue.items[0]
+    assert failure.context_id == "ctx"
+    assert failure.targets == ["127.0.0.1"]
+    assert failure.ports == ["80"]
+    assert failure.results == []
+    assert failure.nmap_xml == ""
+    assert failure.has_more is True
+    assert "timed out" in failure.error
+    assert str(PORT_SCAN_TIMEOUT_SECONDS) in failure.error
+
+
+def test_do_port_scan_queues_failure_without_launching_when_stop_event_set(monkeypatch):
+    item = PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=True)
+    result_queue = ResultQueue()
+    popen_calls = []
+    monkeypatch.setattr(worker.shutil, "which", lambda name: "/usr/bin/nmap")
+    monkeypatch.setattr(worker.tempfile, "TemporaryFile", lambda mode: TemporaryFile(NMAP_XML))
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *args, **kwargs: popen_calls.append(args))
+
+    stop_event = Event()
+    stop_event.set()
+    _do_port_scan(result_queue, item, Store(), Embedder(), Store(), Embedder(), stop_event=stop_event)
+
+    assert popen_calls == []
+    assert len(result_queue.items) == 1
+    failure = result_queue.items[0]
+    assert failure.results == []
+    assert failure.nmap_xml == ""
+    assert "stopped" in failure.error.lower()
+
+
+def test_do_port_scan_runs_when_stop_event_is_not_set(monkeypatch):
+    item = PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=True)
+    result_queue = ResultQueue()
+
+    monkeypatch.setattr(worker.shutil, "which", lambda name: "/usr/bin/nmap")
+    monkeypatch.setattr(worker.tempfile, "TemporaryFile", lambda mode: TemporaryFile(NMAP_XML))
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *args, **kwargs: FakeProc(0))
+    monkeypatch.setattr(worker, "safe_embedder", lambda embedder, docs: docs)
+
+    _do_port_scan(result_queue, item, Store(), Embedder(), Store(), Embedder(), stop_event=Event())
+
+    assert result_queue.items[0].results[0].port == 80
+
+
+def test_port_scan_worker_forwards_stop_event(monkeypatch):
+    class Ctx:
+        nmap_store = Store()
+        nmap_embedder = Embedder()
+        portscan_store = Store()
+        portscan_embedder = Embedder()
+
+    seen = []
+    monkeypatch.setattr(
+        worker, "_do_port_scan",
+        lambda *args, **kwargs: seen.append(kwargs.get("stop_event")),
+    )
+    stop_event = Event()
+
+    port_scan_worker(Ctx(), PortScanQueueItem("ctx", ["127.0.0.1"], ["80"], {}, retry=False), ResultQueue(),
+                     stop_event=stop_event)
+
+    assert seen == [stop_event]
+
+
 def test_port_scan_worker_runs_top_ports_first_when_many_ports(monkeypatch):
     calls = []
 
@@ -265,7 +377,7 @@ def test_port_scan_worker_runs_top_ports_first_when_many_ports(monkeypatch):
         portscan_store = Store()
         portscan_embedder = Embedder()
 
-    monkeypatch.setattr(worker, "_do_port_scan", lambda *args: calls.append(args[1].ports.copy()))
+    monkeypatch.setattr(worker, "_do_port_scan", lambda *args, **kwargs: calls.append(args[1].ports.copy()))
     item = PortScanQueueItem("ctx", ["127.0.0.1"], ["1-65535"], {}, retry=False)
 
     port_scan_worker(Ctx(), item, ResultQueue())

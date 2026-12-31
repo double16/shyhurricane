@@ -168,12 +168,15 @@ def test_task_router_dispatches_all_known_items(monkeypatch):
     monkeypatch.setattr(task_queue, "FindingContext", FindingContext)
     monkeypatch.setattr(task_queue, "spider_worker",
                         lambda item, ingest_queue, result_queue: calls.append(("spider", item.uri)))
+    port_stop_events = []
     monkeypatch.setattr(task_queue, "port_scan_worker",
-                        lambda ctx, item, result_queue: calls.append(("port", item.targets)))
+                        lambda ctx, item, result_queue, stop_event=None: (
+                            calls.append(("port", item.targets)), port_stop_events.append(stop_event)))
     monkeypatch.setattr(task_queue, "dir_busting_worker",
                         lambda item, ingest_queue, result_queue: calls.append(("dir", item.uri)))
     monkeypatch.setattr(task_queue, "save_finding_worker", lambda ctx, item: calls.append(("finding", item.title)))
 
+    stop_event = Event()
     task_queue._task_router(
         db="db",
         ingest_queue_path="/tmp/ingest",
@@ -183,10 +186,12 @@ def test_task_router_dispatches_all_known_items(monkeypatch):
         dir_busting_result_queue=FakeQueue(),
         generator_config="generator",
         log_timestamp="202610051234",
+        stop_event=stop_event,
     )
 
     assert ("spider", "https://example.com") in calls
     assert ("port", ["example.com"]) in calls
+    assert port_stop_events and all(event is stop_event for event in port_stop_events)
     assert ("dir", "https://example.com") in calls
     assert ("finding", "Title") in calls
     assert calls.count(("port_warm",)) == 1

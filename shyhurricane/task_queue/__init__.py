@@ -136,7 +136,7 @@ def _task_router(db: str,
                     if port_scan_ctx is None:
                         port_scan_ctx = PortScanContext(db=db, embedder_cache=embedder_cache)
                         port_scan_ctx.warm_up()
-                    port_scan_worker(port_scan_ctx, item, port_scan_result_queue)
+                    port_scan_worker(port_scan_ctx, item, port_scan_result_queue, stop_event=stop_event)
 
                 elif isinstance(item, DirBustingQueueItem):
                     dir_busting_worker(item, ingest_queue, dir_busting_result_queue)
