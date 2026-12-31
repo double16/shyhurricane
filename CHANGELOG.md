@@ -58,6 +58,8 @@
 
 ### Fixes
 
+- Reject invalid SNI and CONNECT hosts when minting proxy certificates, so traversal payloads no longer write
+  private keys outside the certificate directory.
 - Bound graph-capture retries in the ingest worker so a permanently failing item is marked failed instead of blocking later items.
 - Treat only explicit true-like boolean configuration values as enabled, so `OPEN_WORLD=off` and unrecognized values disable open-world access instead of enabling it.
 - Reject unsafe wordlist paths containing shell metacharacters in directory busting instead of interpolating them into a shell command.

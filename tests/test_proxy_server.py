@@ -224,6 +224,118 @@ def test_cert_authority_creates_ca_mints_leaf_and_uses_cache(tmp_path):
     assert sslobj.context is ctx
 
 
+def _nested_cert_dir(tmp_path):
+    cert_dir = tmp_path / "a" / "b" / "certs"
+    cert_dir.mkdir(parents=True)
+    return cert_dir
+
+
+@pytest.mark.parametrize("payload", [
+    "../../evil",
+    "../evil",
+    "..",
+    ".",
+    "a/b",
+    "a\\b",
+    "..\\evil",
+    "/absolute/evil",
+    "example.com/evil",
+    "example.com\\evil",
+    "",
+    "bad_host.example.com",
+    "bad host.example.com",
+    "-bad.example.com",
+    "bad-.example.com",
+    "a..b.example.com",
+    ".example.com",
+    "example.com.",
+    "a" * 64 + ".example.com",
+    "a." * 130,
+    "256.1.1.1",
+    "1.2.3",
+    "not::1",
+    "[::1",
+    "::1]",
+    "[example.com]",
+    "[::1]:443",
+    "fe80::1%eth0",
+    "[fe80::1%eth0]",
+    "example.com\x00",
+    "example.com\n",
+    "%2e%2e%2fevil",
+])
+def test_mint_ctx_for_host_rejects_traversal_and_invalid_hosts(tmp_path, payload):
+    cert_dir = _nested_cert_dir(tmp_path)
+    ca = srv.CertAuthority(cert_dir=cert_dir)
+    before = {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")}
+
+    with pytest.raises(ValueError):
+        ca.mint_ctx_for_host(payload)
+
+    after = {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")}
+    assert after == before
+    assert not (tmp_path / "a" / "evil.key").exists()
+    assert not (tmp_path / "a" / "evil.pem").exists()
+    assert ca._contexts == {}
+
+
+def test_mint_ctx_for_host_rejects_non_string(tmp_path):
+    ca = srv.CertAuthority(cert_dir=_nested_cert_dir(tmp_path))
+
+    with pytest.raises(ValueError):
+        ca.mint_ctx_for_host(None)
+
+
+def test_sni_cb_rejects_invalid_host_without_writing_files(tmp_path):
+    cert_dir = _nested_cert_dir(tmp_path)
+    ca = srv.CertAuthority(cert_dir=cert_dir)
+    before = {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")}
+
+    class SslObj:
+        context = None
+
+    sslobj = SslObj()
+    ca._sni_cb(sslobj, "../../evil", ca.base_ctx)
+
+    assert sslobj.context is None
+    assert {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")} == before
+
+
+def test_cert_paths_for_host_containment(tmp_path):
+    cert_path, key_path = srv._cert_paths_for_host(tmp_path, "example.com")
+
+    assert cert_path.parent == tmp_path.resolve()
+    assert key_path.parent == tmp_path.resolve()
+    assert cert_path.name == "example.com.pem"
+    assert key_path.name == "example.com.key"
+
+    with pytest.raises(ValueError):
+        srv._cert_paths_for_host(tmp_path, "../../evil")
+
+
+def test_mint_ctx_for_host_accepts_dns_ip_and_bracketed_ipv6(tmp_path):
+    cert_dir = _nested_cert_dir(tmp_path)
+    ca = srv.CertAuthority(cert_dir=cert_dir)
+
+    assert srv.split_authority("example.com:443") == ("example.com", "443")
+    assert srv.split_authority("example.com") == ("example.com", "")
+    assert srv.split_authority("[::1]:443") == ("::1", "443")
+
+    for host in ("example.com", "sub.example.com", "localhost", "127.0.0.1", "::1"):
+        ca.mint_ctx_for_host(host)
+    assert ca.mint_ctx_for_host("[::1]") is ca.mint_ctx_for_host("::1")
+
+    for filename in (
+        "example.com.pem", "example.com.key",
+        "sub.example.com.pem", "localhost.pem",
+        "127.0.0.1.pem", "127.0.0.1.key",
+        "::1.pem", "::1.key",
+    ):
+        assert Path(cert_dir, filename).exists(), filename
+    # Every file under the parent lives inside cert_dir.
+    assert all(path.is_relative_to(cert_dir.resolve()) for path in tmp_path.rglob("*") if path.is_file())
+
+
 def test_cert_authority_requires_cryptography(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "have_cryptography", lambda: False)
 
@@ -609,6 +721,21 @@ async def test_connect_ipv6_authority_is_not_split_on_colons():
 
     assert minted == ["::1"]
     assert b"v6" in writer.data
+
+
+@pytest.mark.asyncio
+async def test_connect_rejects_invalid_host_without_establishing_tunnel():
+    class BadCA:
+        def mint_ctx_for_host(self, host):
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+
+    writer = await run_connect(
+        srv.ReplayProxy(DummyStore({}), BadCA()), "../../evil:443",
+        b"GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n")
+
+    assert b"HTTP/1.1 200 Connection Established" not in writer.data
+    assert b"HTTP/1.1 500 Internal Server Error" in writer.data
+    assert writer.closed is True
 
 
 @pytest.mark.asyncio

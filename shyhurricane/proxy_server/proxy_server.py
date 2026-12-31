@@ -7,7 +7,9 @@
 #
 import asyncio
 import base64
+import ipaddress
 import json
+import re
 import ssl
 import contextlib
 import logging
@@ -15,7 +17,7 @@ from asyncio import Server
 from http import HTTPStatus
 from os import PathLike
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Set, Iterable
+from typing import Dict, Optional, Tuple, Set, Iterable, Union
 
 from cachetools import TTLCache
 from cryptography.hazmat._oid import ExtendedKeyUsageOID
@@ -161,6 +163,65 @@ class ContentStore:
         return urls_with_path or urls_in_domain or set(map(lambda e: parse_target_info(e).to_url(), netloc))
 
 
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+
+
+def _normalize_cert_host(host) -> Tuple[str, Optional[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]]:
+    """Validate and normalize a host for certificate minting.
+
+    Accepts a DNS name, an IPv4 literal, or an IPv6 literal (bare or
+    bracketed, as produced by split_authority). Returns (normalized_host,
+    ip_address) where ip_address is None for DNS names. Raises ValueError
+    for anything else, including path separators, ``..``, empty labels,
+    underscores, control characters, and overlong names.
+    """
+    if not isinstance(host, str) or not host:
+        raise ValueError(f"invalid host for certificate minting: {host!r}")
+    if any(ord(char) <= 32 or ord(char) == 127 for char in host) or "/" in host or "\\" in host:
+        raise ValueError(f"invalid host for certificate minting: {host!r}")
+    if host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]") and len(host) >= 3):
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+        inner = host[1:-1]
+        if not inner or "%" in inner:
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+        try:
+            address = ipaddress.IPv6Address(inner)
+        except ValueError:
+            raise ValueError(f"invalid host for certificate minting: {host!r}") from None
+        return str(address), address
+    if ":" in host:
+        if "%" in host:
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+        try:
+            address = ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ValueError(f"invalid host for certificate minting: {host!r}") from None
+        return str(address), address
+    if len(host) > 253:
+        raise ValueError(f"invalid host for certificate minting: {host!r}")
+    labels = host.split(".")
+    if any(not label or len(label) > 63 or not _DNS_LABEL_RE.match(label) for label in labels):
+        raise ValueError(f"invalid host for certificate minting: {host!r}")
+    if all(label.isdigit() for label in labels):
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ValueError:
+            raise ValueError(f"invalid host for certificate minting: {host!r}") from None
+        return str(address), address
+    return host, None
+
+
+def _cert_paths_for_host(cert_dir, host: str) -> Tuple[Path, Path]:
+    """Resolve cert/key paths for a validated host, contained in cert_dir."""
+    root = Path(cert_dir).resolve()
+    cert_path = (root / f"{host}.pem").resolve()
+    key_path = (root / f"{host}.key").resolve()
+    if cert_path.parent != root or key_path.parent != root:
+        raise ValueError(f"certificate path for host {host!r} escapes cert_dir")
+    return cert_path, key_path
+
+
 def have_cryptography() -> bool:
     try:
         import cryptography  # noqa
@@ -236,16 +297,18 @@ class CertAuthority:
             f.write(cert.public_bytes(serialization.Encoding.PEM))
 
     def mint_ctx_for_host(self, host: str) -> ssl.SSLContext:
-        if host in self._contexts:
-            return self._contexts[host]
+        # Validate before any cache lookup or file access: SNI/CONNECT hosts
+        # are attacker-controlled and must not be able to escape cert_dir.
+        normalized, ip_address = _normalize_cert_host(host)
+        if normalized in self._contexts:
+            return self._contexts[normalized]
+        cert_path, key_path = _cert_paths_for_host(self.cert_dir, normalized)
         from cryptography import x509
         from cryptography.x509.oid import NameOID
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.hazmat.primitives.serialization import load_pem_private_key
         import datetime
-        cert_path = Path(self.cert_dir, f"{host}.pem")
-        key_path = Path(self.cert_dir, f"{host}.key")
         with open(self.ca_key, "rb") as f:
             ca_key = load_pem_private_key(f.read(), password=None)
         with open(self.ca_cert, "rb") as f:
@@ -253,8 +316,11 @@ class CertAuthority:
 
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         now = datetime.datetime.now(datetime.UTC)
-        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
-        san = x509.SubjectAlternativeName([x509.DNSName(host)])
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, normalized)])
+        if ip_address is not None:
+            san = x509.SubjectAlternativeName([x509.IPAddress(ip_address)])
+        else:
+            san = x509.SubjectAlternativeName([x509.DNSName(normalized)])
         cert = (
             x509.CertificateBuilder()
             .subject_name(subject).issuer_name(ca_cert.subject)
@@ -278,13 +344,16 @@ class CertAuthority:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self._tune_ctx_for_h2(ctx)
         ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
-        self._contexts[host] = ctx
+        self._contexts[normalized] = ctx
         return ctx
 
     def _sni_cb(self, sslobj: ssl.SSLObject, server_name: str, ctx: ssl.SSLContext):
         host = server_name or "localhost"
         try:
             sslobj.context = self.mint_ctx_for_host(host)
+        except ValueError as exc:
+            # Invalid SNI: keep the base context and write no files.
+            logger.warning(f"refusing to mint cert for invalid SNI host {server_name!r}: {exc}")
         except Exception:
             pass
 
@@ -659,10 +728,13 @@ class ReplayProxy:
 
             if method == "CONNECT":
                 _ = await ReplayProxy.read_headers(reader)  # drain CONNECT headers
+                host, _port = split_authority(target)
+                # Mint (and validate) before acknowledging: an invalid host
+                # falls through to the outer handler, which returns 500 and
+                # closes the connection without a 200 or any file write.
+                leaf_ctx = self.ca.mint_ctx_for_host(host)
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await ReplayProxy.drain_with_timeout(writer)
-                host, _port = split_authority(target)
-                leaf_ctx = self.ca.mint_ctx_for_host(host)
                 tls_reader, tls_writer, alpn = await ReplayProxy.upgrade_to_tls(reader, writer, leaf_ctx)
                 is_tls = True
                 if alpn == "h2":
