@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Reject type-malformed Nuclei findings with HTTP 400 instead of crashing with HTTP 500 during rendering.
 - Reject active scanning tools (spidering, directory busting, port scanning) with an explicit error when open-world access is disabled, instead of relying on an assert that `PYTHONOPTIMIZE` strips.
 - Use OpenAI embedders when `OPENAI_MODEL` is configured instead of falling back to local SentenceTransformers.
 - Use a read-only `/health` check in `ingest.py` instead of posting an empty ingest item, so verification no longer creates bogus queue entries.

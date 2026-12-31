@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import shyhurricane.nuclei_findings as nf
 
 
@@ -155,3 +157,63 @@ def test_conversion_preserves_structured_metadata_without_confirming_issue():
     assert converted["metadata"]["verification_status"] == "unverified"
     converted = nf.nuclei_finding_to_markdown(finding(info={"classification": "invalid"}))
     assert converted["metadata"]["cwe_ids"] == []
+
+
+@pytest.mark.parametrize("record", [
+    finding(info="oops"),
+    finding(info=["oops"]),
+    finding(type=1),
+    finding(timestamp=123456),
+    finding(info={"name": "Example", "tags": "xss"}),
+    finding(info={"name": "Example", "reference": "https://example.com/ref"}),
+    finding(info={"name": "Example", "severity": 5}),
+    finding(info={"name": "Example", "description": 42}),
+    finding(info={"name": "Example", "author": 42}),
+    finding(info={"name": "Example", "author": ["a", 1]}),
+    finding(info={"name": "Example", "tags": ["xss", 1]}),
+    finding(info={"name": "Example", "reference": [1]}),
+    finding(port=["443"]),
+    finding(scheme=1),
+    finding(response=123),
+    finding(**{"extracted-results": "secret"}),
+    finding(url=42),
+    finding(**{"template-id": 42}),
+    "not a record",
+])
+def test_malformed_nuclei_records_raise_value_error(record):
+    with pytest.raises(ValueError):
+        nf.nuclei_finding_to_markdown(record)
+    with pytest.raises(ValueError):
+        nf.finding_to_markdown(record, max_chars=1024, show_binary=False)
+
+
+def test_is_nuclei_finding_requires_typed_identity_fields():
+    assert nf.is_nuclei_finding(finding(info="oops")) is False
+    assert nf.is_nuclei_finding(finding(info=["oops"])) is False
+    assert nf.is_nuclei_finding(finding(**{"template-id": 42})) is False
+    assert nf.is_nuclei_finding(finding(url=42, **{"matched-at": None, "host": None})) is False
+    assert nf.is_nuclei_finding("not a record") is False
+    assert nf.is_nuclei_finding(finding()) is True
+
+
+def test_well_formed_nuclei_record_renders_unchanged():
+    converted = nf.nuclei_finding_to_markdown(finding())
+
+    assert converted["title"] == "Example Finding on https://example.com/path"
+    assert converted["targets"] == ["https://example.com/path"]
+    assert "Tags: xss, cve" in converted["markdown"]
+    assert "- https://ref.example" in converted["markdown"]
+    assert "**Severity:** Critical" in converted["markdown"]
+    assert "2025-08-06 12:03:55" in converted["markdown"]
+    assert converted["metadata"]["severity"] == "critical"
+
+
+def test_tolerated_nuclei_field_shapes_still_render():
+    converted = nf.nuclei_finding_to_markdown(finding(
+        port=443,
+        info={"name": "Example", "author": "a", "metadata": "invalid", "classification": "invalid"},
+    ))
+
+    assert converted["title"] == "Example on https://example.com/path"
+    assert "Author(s): a" in converted["markdown"]
+    assert "not-a-date" in nf.finding_to_markdown(finding(timestamp="not-a-date"), 1024, False)
