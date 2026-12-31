@@ -244,6 +244,27 @@ def test_cleanup_is_bounded_preserves_published_evidence_and_defers_failure(monk
         publisher.cleanup()
 
 
+def test_cleanup_stage2_filters_relationships_by_ownership():
+    generation = GraphPublisher.cleanup_stages({"id": "retired", "capture": "capture", "abandoned": False})
+    # Stage 2 must require relationship ownership, not just node ownership.
+    assert "n._publication_id=$id" in generation[1][0]
+    assert "r._publication_id=$id" in generation[1][0]
+    assert "r._publication_id=p.id" in generation[1][1]
+    # Stage 1 keeps its relationship-only select and gains the same delete re-check.
+    assert generation[0][0].startswith(
+        "MATCH (p:GraphPublication {id:$id}), (c:GraphCapture {id:p.capture_id})"
+    )
+    assert "WHERE r._publication_id=$id RETURN" in generation[0][0]
+    assert "r._publication_id=p.id" in generation[0][1]
+    legacy = GraphPublisher.cleanup_stages(
+        {"id": identity("legacy-publication", "capture"), "capture": "capture", "abandoned": False}
+    )
+    assert "n.capture_id=$capture AND n._publication_id IS NULL" in legacy[1][0]
+    assert "r.capture_id=$capture AND r._publication_id IS NULL" in legacy[1][0]
+    assert "r.capture_id=c.id AND r._publication_id IS NULL" in legacy[1][1]
+    assert "r.capture_id=c.id AND r._publication_id IS NULL" in legacy[0][1]
+
+
 def test_metadata_and_activation_memory_errors_are_terminal_and_retirement_failure_is_logged(
     event, monkeypatch, caplog
 ):

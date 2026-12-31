@@ -93,9 +93,7 @@ remove only this temporary test container with `docker rm -f graph-publication-t
 
 The cleanup verification harness, `tests/graph/test_cleanup_verification.py`, additionally
 requires a second dedicated inventory instance on a separate port
-(`GRAPH_INVENTORY_TEST_URI=bolt://127.0.0.1:17688`); run it with both URIs set. Its
-`a7j` test is a strict `xfail` until publication cleanup stage 2 preserves
-foreign-owned relationships.
+(`GRAPH_INVENTORY_TEST_URI=bolt://127.0.0.1:17688`); run it with both URIs set.
 
 Run the test suite with the project-local UV cache:
 

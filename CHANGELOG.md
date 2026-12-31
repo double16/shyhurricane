@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Preserve relationships owned by other publications when cleaning up retired graph publications.
 - Reject out-of-range or non-numeric ports and reversed port ranges in `port_scan` instead of queueing them.
 - Skip malformed stored records in the replay proxy instead of crashing, and return generic 500 responses without exception details.
 - Fix `site:` netloc matching raising on bare IPv6 addresses, including zone IDs.

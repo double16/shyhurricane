@@ -508,15 +508,20 @@ class GraphPublisher:
         legacy = publication["id"] == identity("legacy-publication", publication["capture"])
         owner = "n.capture_id=$capture AND n._publication_id IS NULL" if legacy else "n._publication_id=$id"
         relation = "r.capture_id=$capture AND r._publication_id IS NULL" if legacy else "r._publication_id=$id"
+        delete_relation = (
+            "r.capture_id=c.id AND r._publication_id IS NULL" if legacy else "r._publication_id=p.id"
+        )
         stages = [
             (
                 f"MATCH ()-[r:RELATES]->() WHERE {relation} RETURN r.id AS id ORDER BY r.id LIMIT $limit",
-                "UNWIND $rows AS row MATCH ()-[r:RELATES {id:row.id}]->() DELETE r",
+                f"UNWIND $rows AS row MATCH ()-[r:RELATES {{id:row.id}}]->() "
+                f"WHERE {delete_relation} DELETE r",
             ),
             (
-                f"MATCH (n:GraphEntity)-[r:RELATES]-() WHERE {owner} "
+                f"MATCH (n:GraphEntity)-[r:RELATES]-() WHERE {owner} AND {relation} "
                 "RETURN DISTINCT r.id AS id ORDER BY id LIMIT $limit",
-                "UNWIND $rows AS row MATCH ()-[r:RELATES {id:row.id}]->() DELETE r",
+                f"UNWIND $rows AS row MATCH ()-[r:RELATES {{id:row.id}}]->() "
+                f"WHERE {delete_relation} DELETE r",
             ),
             (
                 f"MATCH (n:GraphEntity) WHERE {owner} AND NOT EXISTS {{ MATCH (n)--() }} "

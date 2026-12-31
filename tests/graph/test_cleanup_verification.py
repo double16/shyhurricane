@@ -4,10 +4,9 @@ Requires dedicated instances (see CONTRIBUTING.md):
   NEO4J_TEST_URI=bolt://127.0.0.1:17687
   GRAPH_INVENTORY_TEST_URI=bolt://127.0.0.1:17688
 
-a7j is encoded as a strict xfail: it passes only once publication cleanup
-stage 2 stops deleting relationships owned by other publications. c22 is a
-characterization test: it documents that a single cleanup pass advances the
-candidate cursor past an ineligible candidate.
+a7j verifies that publication cleanup stage 2 preserves relationships owned
+by other publications. c22 is a characterization test: it documents that a
+single cleanup pass advances the candidate cursor past an ineligible candidate.
 """
 
 import os
@@ -105,11 +104,6 @@ def test_cleanup_stage1_deletes_legacy_owned_relationship(neo4j):
     assert _remaining_relationships(neo4j, "cleanup-verif-legacy-rel") == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="shyhurricane-a7j: cleanup stage 2 selects relationships by node ownership only "
-    "and deletes foreign-owned relationships incident to retiring nodes",
-)
 def test_cleanup_stage2_preserves_foreign_owned_relationship(neo4j):
     _seed_legacy_publication(neo4j, foreign=True)
     assert neo4j.cleanup()["selected"] == 1
