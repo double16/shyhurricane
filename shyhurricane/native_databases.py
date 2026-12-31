@@ -150,6 +150,44 @@ def neo4j_command(directory, home, port, windows):
     return command, env
 
 
+def _qdrant_get_json(endpoint, path):
+    url = f"http://{endpoint}/{path}" if path else f"http://{endpoint}/"
+    with urlopen(url, timeout=2) as response:
+        status = getattr(response, "status", None)
+        if isinstance(status, int) and status != 200:
+            raise ValueError(f"Qdrant {path or '/'} returned HTTP {status}")
+        payload = response.read()
+    try:
+        parsed = json.loads(payload)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Qdrant {path or '/'} did not return JSON") from error
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Qdrant {path or '/'} did not return a JSON object")
+    return parsed
+
+
+def _qdrant_ready(endpoint):
+    with urlopen(f"http://{endpoint}/readyz", timeout=2) as response:
+        response.read()
+    # A bare HTTP 200 proves nothing: only Qdrant serves a root document
+    # identifying itself by title and version.
+    root = _qdrant_get_json(endpoint, "")
+    title = root.get("title")
+    version = root.get("version")
+    if not isinstance(title, str) or "qdrant" not in title.lower() or not isinstance(version, str) or not version:
+        raise ValueError("Qdrant root endpoint did not identify a Qdrant server")
+    payload = _qdrant_get_json(endpoint, "collections")
+    if "status" in payload and payload["status"] != "ok":
+        raise ValueError("Qdrant /collections did not report ok")
+    result = payload.get("result", payload)
+    collections = result.get("collections") if isinstance(result, dict) else None
+    if not isinstance(collections, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]
+        for item in collections
+    ):
+        raise ValueError("Qdrant /collections did not return a collections list")
+
+
 def ready(database, endpoint):
     if database == "neo4j":
         from neo4j import GraphDatabase
@@ -159,9 +197,7 @@ def ready(database, endpoint):
         with GraphDatabase.driver(endpoint, auth=auth, connection_timeout=2, max_transaction_retry_time=0) as driver:
             driver.execute_query("RETURN 1", database_="neo4j")
     else:
-        for path in ("readyz", "collections"):
-            with urlopen(f"http://{endpoint}/{path}", timeout=2) as response:
-                response.read()
+        _qdrant_ready(endpoint)
 
 
 def wait_ready(database, endpoint, process, logfile, stopping):
@@ -175,7 +211,23 @@ def wait_ready(database, endpoint, process, logfile, stopping):
     raise RuntimeError(f"{database} exited or did not become ready. See {logfile}")
 
 
-def start_database(root, database, processes, stopping):
+_START_ATTEMPTS = 3
+
+
+class _PortRace(RuntimeError):
+    """An allocated port was taken before the child could bind it."""
+
+
+def _port_available(port):
+    try:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    return True
+
+
+def _launch_database(root, database, processes, stopping):
     system = platform.system()
     windows = system == "Windows"
     directory = root / "databases" / database
@@ -184,10 +236,12 @@ def start_database(root, database, processes, stopping):
     logfile.parent.mkdir(exist_ok=True)
     if database == "neo4j":
         port, = ports(1)
+        allocated_ports = [port]
         args, env = neo4j_command(directory, home, port, windows)
         endpoint = f"bolt://127.0.0.1:{port}"
     else:
         port, grpc = ports(2)
+        allocated_ports = [port, grpc]
         config = directory / "qdrant.yaml"
         config.write_text(yaml.safe_dump({
             "storage": {"storage_path": str(directory / "store"), "snapshots_path": str(directory / "snapshots")},
@@ -203,6 +257,12 @@ def start_database(root, database, processes, stopping):
             QDRANT__STORAGE__SNAPSHOTS_PATH=str(directory / "snapshots"),
         )
         endpoint = f"127.0.0.1:{port}"
+    # ports() releases its probe listeners before configuration, so a local
+    # process can claim a port meanwhile. Holding a listener would block
+    # the child itself, so re-probe immediately before spawning and let
+    # start_database retry with fresh ports if a port was taken.
+    if not all(_port_available(port) for port in allocated_ports):
+        raise _PortRace(f"Allocated {database} port was taken before launch")
     with logfile.open("ab") as log:
         process = subprocess.Popen(
             args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -211,6 +271,26 @@ def start_database(root, database, processes, stopping):
     processes.append(process)
     wait_ready(database, endpoint, process, logfile, stopping)
     return endpoint
+
+
+def start_database(root, database, processes, stopping):
+    # Retry only port races and children that exited before readiness (the
+    # bind-failure signature); a still-running child, a launch error, or
+    # stopping must surface instead of leaking or masking a real failure.
+    attempt = 0
+    while True:
+        attempt += 1
+        before = len(processes)
+        try:
+            return _launch_database(root, database, processes, stopping)
+        except _PortRace:
+            if attempt >= _START_ATTEMPTS:
+                raise
+        except RuntimeError:
+            if attempt >= _START_ATTEMPTS or len(processes) == before or processes[-1].poll() is None:
+                raise
+            processes.pop()
+        logger.warning("%s launch attempt %d failed; retrying with fresh ports", database, attempt)
 
 
 def stop_process(process, *, force=True):
