@@ -111,6 +111,74 @@ async def test_validate_wordlist_accepts_existing_local_file(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_validate_wordlist_accepts_existing_var_tmp_file(monkeypatch):
+    class Result:
+        return_code = 0
+
+    commands = []
+
+    async def run_command(*args, **kwargs):
+        commands.append(args[1])
+        return Result()
+
+    monkeypatch.setattr(directory, "_run_unix_command", run_command)
+
+    assert await directory.validate_wordlist(None, "/var/tmp/words.txt") == "/var/tmp/words.txt"
+    assert commands == ["test -s /var/tmp/words.txt"]
+
+
+@pytest.mark.asyncio
+async def test_validate_wordlist_accepts_existing_relative_file(monkeypatch):
+    class Result:
+        return_code = 0
+
+    async def run_command(*args, **kwargs):
+        return Result()
+
+    monkeypatch.setattr(directory, "_run_unix_command", run_command)
+
+    assert await directory.validate_wordlist(None, "words.txt") == "words.txt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    "/tmp/x'; touch /tmp/pwned; echo '",
+    '/tmp/x"; touch /tmp/pwned; echo "',
+    "/tmp/$(touch /tmp/pwned).txt",
+    "/tmp/`touch /tmp/pwned`.txt",
+    "/tmp/x; touch /tmp/pwned",
+    "/tmp/x && touch /tmp/pwned",
+    "/tmp/x | touch /tmp/pwned",
+    "/tmp/x > /tmp/pwned",
+    "/tmp/word list.txt",
+    "/tmp/x\ntouch /tmp/pwned",
+    "/tmp/*.txt",
+    "/tmp/x\\y.txt",
+    "x'; touch /tmp/pwned; echo '",
+    "/usr/share/x'; touch /tmp/pwned; echo '",
+])
+async def test_validate_wordlist_rejects_shell_injection_without_executing(monkeypatch, payload):
+    class Result:
+        return_code = 0
+
+    calls = []
+
+    async def run_command(*args, **kwargs):
+        calls.append(args)
+        return Result()
+
+    async def find_wordlists(ctx, name):
+        calls.append((ctx, name))
+        return FindWordlistsResult(paths=["/usr/share/wordlists/words.txt"])
+
+    monkeypatch.setattr(directory, "_run_unix_command", run_command)
+    monkeypatch.setattr(directory, "find_wordlists", find_wordlists)
+
+    assert await directory.validate_wordlist(None, payload) is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_validate_wordlist_corrects_to_found_wordlist(monkeypatch):
     class Result:
         return_code = 1

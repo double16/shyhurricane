@@ -2,6 +2,8 @@ import asyncio
 import logging
 import os.path
 import queue
+import re
+import shlex
 import time
 from multiprocessing import Queue
 from typing import Annotated, Dict, List, Optional, Union
@@ -238,11 +240,22 @@ async def directory_buster(
     )
 
 
+# Wordlist paths are file paths, not shell syntax. Only allow characters
+# that cannot alter shell parsing (no quotes, whitespace, metacharacters,
+# or control characters) so an untrusted value can never break out of the
+# `test -s` command built in validate_wordlist. shlex.quote is applied as
+# defence in depth when the command is built.
+_WORDLIST_PATH_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+
+
 async def validate_wordlist(ctx: Context, wordlist: str) -> Union[str, None]:
+    if not _WORDLIST_PATH_RE.match(wordlist):
+        logger.warning("Rejected unsafe wordlist path: %r", wordlist)
+        return None
     wordlist_filename = os.path.split(wordlist)[-1]
     try:
         if wordlist.startswith("/tmp/") or wordlist.startswith("/var/tmp/") or not wordlist.startswith("/"):
-            test_for_file = await _run_unix_command(ctx, "test -s '" + wordlist + "'", additional_hosts=None)
+            test_for_file = await _run_unix_command(ctx, f"test -s {shlex.quote(wordlist)}", additional_hosts=None)
             if test_for_file.return_code == 0:
                 return wordlist
 
