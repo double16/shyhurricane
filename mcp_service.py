@@ -80,10 +80,19 @@ def configure_shutdown_logging() -> None:
     logger.propagate = False
 
 
-def _str_to_bool(bool_as_str: str) -> bool:
-    if bool_as_str in ["False", "false", "0", "no", ""]:
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"", "false", "0", "no", "off", "disabled"})
+
+
+def _str_to_bool(bool_as_str: str | None) -> bool:
+    if bool_as_str is None:
         return False
-    return True
+    normalized = bool_as_str.strip().lower()
+    if normalized in _FALSE_VALUES:
+        return False
+    # Fail closed: only explicit true-like values enable the option, so
+    # values such as "off " or typos disable rather than enable open world.
+    return normalized in _TRUE_VALUES
 
 
 TRANSPORTS = ("streamable-http", "sse", "streamable-http-modern")
