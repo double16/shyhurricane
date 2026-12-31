@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "shyhurricane",
+  "project_id": "2a47c631-5467-45eb-ab7c-1fafae54dd95"
+}
