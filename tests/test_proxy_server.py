@@ -638,6 +638,46 @@ async def test_read_body_http11_is_case_insensitive():
 
 
 @pytest.mark.asyncio
+async def test_drain_body_http11_streams_large_content_length_without_buffering():
+    body = b"x" * 200_000
+    reader = asyncio.StreamReader()
+    reader.feed_data(body)
+    reader.feed_eof()
+    assert await srv.ReplayProxy.drain_body_http11(reader, {"Content-Length": str(len(body))}, chunk_size=1024) == len(body)
+    assert reader.at_eof()
+
+
+@pytest.mark.asyncio
+async def test_drain_body_http11_streams_large_chunked_body():
+    payload = b"y" * 100_000
+    wire = b"".join(
+        f"{len(payload[i:i + 4096]):x}\r\n".encode() + payload[i:i + 4096] + b"\r\n"
+        for i in range(0, len(payload), 4096)
+    ) + b"0\r\n\r\n"
+    reader = asyncio.StreamReader()
+    reader.feed_data(wire)
+    reader.feed_eof()
+    assert await srv.ReplayProxy.drain_body_http11(reader, {"Transfer-Encoding": "chunked"}, chunk_size=1024) == len(payload)
+    assert reader.at_eof()
+
+
+@pytest.mark.asyncio
+async def test_inner_http11_discards_large_post_body_and_responds():
+    body = b"z" * 150_000
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: "
+                     + str(len(body)).encode() + b"\r\n\r\n" + body)
+    reader.feed_eof()
+    writer = DummyWriter()
+    store = DummyStore({("POST", "https://example.com/submit"): (200, {}, b"ok")})
+
+    await srv.ReplayProxy.handle_inner_http11(reader, writer, "example.com", store)
+
+    assert b"HTTP/1.1 200 OK" in writer.data
+    assert writer.closed is True
+
+
+@pytest.mark.asyncio
 async def test_content_store_lookup_decodes_lowercase_transfer_encoding():
     class Record:
         payload = {

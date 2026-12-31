@@ -346,36 +346,64 @@ class ReplayProxy:
         return headers
 
     @staticmethod
-    async def read_body_http11(reader: asyncio.StreamReader, headers: Dict[str, str]) -> bytes:
-        # Drain body for POST/PUT. Nuclei typically uses Content-Length; handle chunked minimally.
-        body = b""
+    async def _body_chunks(reader: asyncio.StreamReader, headers: Dict[str, str], chunk_size: int = 65536):
+        """Yield request-body bytes in bounded slices, consuming the whole body.
+
+        Streaming keeps memory flat regardless of body size: callers either
+        discard each slice (the replay proxy never uses request bodies) or
+        join slices only when a body is genuinely needed. Nothing is failed
+        or truncated on oversize bodies; malformed size lines and EOF stop
+        the stream, matching the previous tolerant behaviour.
+        """
         lowered = {k.lower(): v for k, v in headers.items()}
         te = lowered.get("transfer-encoding", "").lower()
         if "chunked" in te:
             while True:
                 line = await ReplayProxy.read_line(reader)
                 if not line:
-                    break
-                size_str = line.strip().split(b";", 1)[0]
+                    return
                 try:
-                    size = int(size_str, 16)
+                    size = int(line.strip().split(b";", 1)[0], 16)
                 except Exception:
-                    break
+                    return
                 if size == 0:
                     # consume trailing CRLF and optional trailer headers
                     _ = await ReplayProxy.read_line(reader)
-                    break
-                chunk = await reader.readexactly(size)
-                body += chunk
+                    return
+                remaining = size
+                while remaining > 0:
+                    chunk = await reader.read(min(chunk_size, remaining))
+                    if not chunk:
+                        return
+                    remaining -= len(chunk)
+                    yield chunk
                 _ = await ReplayProxy.read_line(reader)  # CRLF after chunk
-        else:
-            try:
-                clen = int(lowered.get("content-length", "0"))
-            except Exception:
-                clen = 0
-            if clen > 0:
-                body = await reader.readexactly(clen)
-        return body
+            return
+        try:
+            remaining = int(lowered.get("content-length", "0"))
+        except Exception:
+            remaining = 0
+        while remaining > 0:
+            chunk = await reader.read(min(chunk_size, remaining))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+            yield chunk
+
+    @staticmethod
+    async def read_body_http11(reader: asyncio.StreamReader, headers: Dict[str, str],
+                               chunk_size: int = 65536) -> bytes:
+        """Collect a request body in bounded chunks (callers that only need it)."""
+        return b"".join([chunk async for chunk in ReplayProxy._body_chunks(reader, headers, chunk_size)])
+
+    @staticmethod
+    async def drain_body_http11(reader: asyncio.StreamReader, headers: Dict[str, str],
+                                chunk_size: int = 65536) -> int:
+        """Consume and discard a request body in bounded chunks; return bytes discarded."""
+        total = 0
+        async for chunk in ReplayProxy._body_chunks(reader, headers, chunk_size):
+            total += len(chunk)
+        return total
 
     @staticmethod
     def not_found_html(url: str, recommended_urls: Iterable[str]) -> str:
@@ -498,7 +526,6 @@ class ReplayProxy:
         try:
             # We handle a single request (typical nuclei flow). If you need multiplexing, extend this loop.
             request: Dict[str, str] = {}
-            body_buf = b""
 
             while True:
                 data = await reader.read(65535)
@@ -508,8 +535,9 @@ class ReplayProxy:
                     if isinstance(event, RequestReceived):
                         request = {k.lower(): v for k, v in event.headers}
                     elif isinstance(event, DataReceived):
-                        # Collect POST/PUT data (not used for lookup by default)
-                        body_buf += event.data
+                        # Discard POST/PUT data as frames arrive (not used for
+                        # lookup); acknowledging keeps flow control moving
+                        # without buffering the whole body in memory.
                         conn.acknowledge_received_data(len(event.data), event.stream_id)
                     elif isinstance(event, StreamEnded):
                         try:
@@ -573,9 +601,9 @@ class ReplayProxy:
             return
         method, path, _ = parts[0].upper(), parts[1], parts[2]
         headers = await ReplayProxy.read_headers(reader)
-        # Read and discard body for POST/PUT
+        # Stream and discard body for POST/PUT (never buffered in full)
         if method in ("POST", "PUT", "PATCH"):
-            _ = await ReplayProxy.read_body_http11(reader, headers)
+            await ReplayProxy.drain_body_http11(reader, headers)
 
         url = f"https://{host}{path}"
         await ReplayProxy.write_http11_response(url, method, writer, store)
@@ -654,9 +682,9 @@ class ReplayProxy:
                 host = next((v for k, v in headers.items() if k.lower() == "host"), "")
                 url = f"http://{host}{target}"
 
-            # Drain body for POST/PUT/PATCH over plain HTTP
+            # Stream and discard body for POST/PUT/PATCH over plain HTTP
             if method in ("POST", "PUT", "PATCH"):
-                _ = await ReplayProxy.read_body_http11(reader, headers)
+                await ReplayProxy.drain_body_http11(reader, headers)
 
             await ReplayProxy.write_http11_response(url, method, writer, self.store)
 
