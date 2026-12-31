@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Use OpenAI embedders when `OPENAI_MODEL` is configured instead of falling back to local SentenceTransformers.
 - Use a read-only `/health` check in `ingest.py` instead of posting an empty ingest item, so verification no longer creates bogus queue entries.
 - Skip malformed Katana entries instead of discarding the whole batch, so valid entries are no longer lost.
 - Drop stored response headers with CRLF, control characters, or invalid names when replaying through the proxy,
