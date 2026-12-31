@@ -58,6 +58,8 @@
 
 ### Fixes
 
+- Drop stored response headers with CRLF, control characters, or invalid names when replaying through the proxy,
+  preventing response splitting while replaying the remaining headers.
 - Reject invalid SNI and CONNECT hosts when minting proxy certificates, so traversal payloads no longer write
   private keys outside the certificate directory.
 - Bound graph-capture retries in the ingest worker so a permanently failing item is marked failed instead of blocking later items.

@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import contextlib
+import logging
 import shutil
 import ssl
 import tempfile
@@ -845,6 +846,314 @@ async def test_write_http11_response_does_not_drop_substring_header_names():
     await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
 
     assert b"Content: keep-me" in writer.data
+
+
+def _header_lines(response: bytes) -> list[bytes]:
+    head = response.split(b"\r\n\r\n", 1)[0]
+    return head.split(b"\r\n")[1:]
+
+
+@pytest.mark.asyncio
+async def test_write_http11_response_drops_crlf_in_header_value(caplog):
+    writer = DummyWriter()
+    store = DummyStore({
+        ("GET", "http://example.com/"): (200, {
+            "Content-Type": "text/plain",
+            "Set-Cookie": "a=b\r\nInjected: x",
+            "X-Good": "yes",
+            "Connection": "keep-alive",
+        }, b"ok"),
+    })
+
+    with caplog.at_level(logging.WARNING, logger=srv.__name__):
+        await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    response = bytes(writer.data)
+    assert b"Injected" not in response
+    assert b"Set-Cookie" not in response
+    assert _header_lines(response) == [
+        b"Content-Type: text/plain",
+        b"X-Good: yes",
+        b"Content-Length: 2",
+        b"Connection: close",
+    ]
+    assert response.endswith(b"\r\n\r\nok")
+    assert any("Set-Cookie" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("bad_headers", [
+    {"Bad\r\nInjected": "x", "X-Good": "yes"},
+    {"Bad\nName": "x", "X-Good": "yes"},
+    {"Bad Name": "x", "X-Good": "yes"},
+    {"": "x", "X-Good": "yes"},
+    {"X-Bad": "a\rb", "X-Good": "yes"},
+    {"X-Bad": "a\nb", "X-Good": "yes"},
+    {"X-Bad": "a\x00b", "X-Good": "yes"},
+    {"X-Bad": "a\x01b", "X-Good": "yes"},
+    {"X-Bad": "a\x1fb", "X-Good": "yes"},
+    {"X-Bad": "a\x7fb", "X-Good": "yes"},
+    {"Content-Type": "text/plain\r\nInjected: x"},
+    {"X-Bad": "euro \u20ac", "X-Good": "yes"},
+])
+@pytest.mark.asyncio
+async def test_write_http11_response_drops_invalid_header_names_and_values(bad_headers):
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (200, bad_headers, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    response = bytes(writer.data)
+    assert b"Injected" not in response
+    assert b"Bad" not in response
+    assert b"X-Bad" not in response
+    assert b"Content-Type: text/plain" not in response
+    assert b"Content-Type: application/octet-stream" in response
+    assert response.endswith(b"\r\n\r\nok")
+
+
+@pytest.mark.asyncio
+async def test_write_http11_response_replays_normal_headers_unchanged_in_order():
+    writer = DummyWriter()
+    headers = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Tab": "a\tb",
+        "X-Latin1": "caf\u00e9",
+        "X-Empty": "",
+    }
+    store = DummyStore({("GET", "http://example.com/"): (200, headers, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    assert _header_lines(bytes(writer.data)) == [
+        b"Content-Type: text/html; charset=utf-8",
+        b"Cache-Control: no-store",
+        b"X-Tab: a\tb",
+        "X-Latin1: caf\u00e9".encode("iso-8859-1"),
+        b"X-Empty: ",
+        b"Content-Length: 2",
+        b"Connection: close",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_h2_send_response_drops_crlf_and_control_headers():
+    class Conn:
+        max_outbound_frame_size = 1024
+
+        def __init__(self):
+            self.headers = []
+            self.ended = []
+
+        def send_headers(self, stream_id, headers, end_stream=False):
+            self.headers.append((stream_id, headers, end_stream))
+
+        def send_data(self, stream_id, data, end_stream=False):
+            pass
+
+        def end_stream(self, stream_id):
+            self.ended.append(stream_id)
+
+        def local_flow_control_window(self, stream_id):
+            return 100
+
+        def data_to_send(self):
+            return b"frame"
+
+    class Transport:
+        def __init__(self):
+            self.data = bytearray()
+
+        def write(self, data):
+            self.data.extend(data)
+
+    conn = Conn()
+    await srv.ReplayProxy._h2_send_response(
+        conn, asyncio.StreamReader(), Transport(), 1, 200,
+        {"Content-Type": "text/plain\r\nInjected: x", "Set-Cookie": "a=b\x01c",
+         "Bad Name": "x", "X-Good": "yes", "Connection": "close"},
+        b"ok",
+    )
+
+    sent = conn.headers[0][1]
+    assert sent == [(":status", "200"), ("x-good", "yes"), ("content-type", "application/octet-stream")]
+
+
+class _H2CaptureConn:
+    max_outbound_frame_size = 1024
+
+    def __init__(self):
+        self.headers = []
+        self.ended = []
+
+    def send_headers(self, stream_id, headers, end_stream=False):
+        self.headers.append((stream_id, headers, end_stream))
+
+    def send_data(self, stream_id, data, end_stream=False):
+        pass
+
+    def end_stream(self, stream_id):
+        self.ended.append(stream_id)
+
+    def local_flow_control_window(self, stream_id):
+        return 100
+
+    def data_to_send(self):
+        return b"frame"
+
+
+class _H2CaptureTransport:
+    def __init__(self):
+        self.data = bytearray()
+
+    def write(self, data):
+        self.data.extend(data)
+
+
+async def _h2_sent_headers(status, headers, body=b"ok"):
+    conn = _H2CaptureConn()
+    await srv.ReplayProxy._h2_send_response(conn, asyncio.StreamReader(), _H2CaptureTransport(), 1, status,
+                                            headers, body)
+    return conn.headers[0][1]
+
+
+@pytest.mark.parametrize("bad_name", ["X-Good\n", "X-Good\r", "X-Good\r\n", "X-Good\nInjected", "\nX-Good"])
+def test_is_safe_header_rejects_trailing_cr_lf_in_name(bad_name):
+    assert srv._is_safe_header("X-Good", "x")
+    assert not srv._is_safe_header(bad_name, "x")
+    assert not srv._is_safe_header("X-Good", "x\n")
+
+
+@pytest.mark.parametrize("bad_name", ["X-Good\n", "X-Good\r", "X-Good\r\n"])
+@pytest.mark.asyncio
+async def test_write_http11_response_drops_trailing_cr_lf_header_names(bad_name):
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (200, {bad_name: "evil", "X-Good": "yes"}, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    response = bytes(writer.data)
+    assert b"evil" not in response
+    assert b"Injected" not in response
+    assert _header_lines(response) == [
+        b"X-Good: yes",
+        b"Content-Type: application/octet-stream",
+        b"Content-Length: 2",
+        b"Connection: close",
+    ]
+
+
+@pytest.mark.parametrize("bad_name", ["X-Good\n", "X-Good\r", "X-Good\r\n"])
+@pytest.mark.asyncio
+async def test_h2_send_response_drops_trailing_cr_lf_header_names(bad_name):
+    sent = await _h2_sent_headers(200, {bad_name: "evil", "X-Good": "yes"})
+
+    assert sent == [(":status", "200"), ("x-good", "yes"), ("content-type", "application/octet-stream")]
+
+
+@pytest.mark.parametrize("bad_status", [
+    "200\r\nInjected: x",
+    "200\nInjected: x",
+    "not-a-status",
+    "",
+    None,
+    42,
+    600,
+    999,
+    200.0,
+    True,
+])
+@pytest.mark.asyncio
+async def test_write_http11_response_falls_back_for_invalid_status(bad_status):
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (bad_status, {"X-Good": "yes"}, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    response = bytes(writer.data)
+    assert response.split(b"\r\n", 1)[0] == b"HTTP/1.1 200 OK"
+    assert b"Injected" not in response
+    assert _header_lines(response) == [
+        b"X-Good: yes",
+        b"Content-Type: application/octet-stream",
+        b"Content-Length: 2",
+        b"Connection: close",
+    ]
+
+
+@pytest.mark.parametrize("status,expected", [(201, b"HTTP/1.1 201 Created"), ("202", b"HTTP/1.1 202 Accepted")])
+@pytest.mark.asyncio
+async def test_write_http11_response_replays_valid_status(status, expected):
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (status, {"X-Good": "yes"}, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    assert bytes(writer.data).split(b"\r\n", 1)[0] == expected
+
+
+@pytest.mark.parametrize("bad_status", [
+    "200\r\nInjected: x",
+    "200\nInjected: x",
+    "not-a-status",
+    "",
+    None,
+    42,
+    600,
+    200.0,
+    True,
+])
+@pytest.mark.asyncio
+async def test_h2_send_response_falls_back_for_invalid_status(bad_status):
+    sent = await _h2_sent_headers(bad_status, {"X-Good": "yes"})
+
+    assert sent[0] == (":status", "200")
+    assert sent == [(":status", "200"), ("x-good", "yes"), ("content-type", "application/octet-stream")]
+
+
+@pytest.mark.parametrize("status,expected", [(201, "201"), ("202", "202"), (418, "418")])
+@pytest.mark.asyncio
+async def test_h2_send_response_replays_valid_status(status, expected):
+    sent = await _h2_sent_headers(status, {"X-Good": "yes"})
+
+    assert sent[0] == (":status", expected)
+
+
+@pytest.mark.parametrize("status,default,expected", [
+    (200, 404, 200),
+    ("201", 404, 201),
+    ("bogus", 404, 404),
+    ("200\r\nInjected: x", 200, 200),
+    (None, 404, 404),
+    (True, 404, 404),
+    (99, 404, 404),
+    (600, "nope", 200),
+])
+def test_coerce_status_validates_status_and_default(status, default, expected):
+    assert srv._coerce_status(status, default=default) == expected
+
+
+@pytest.mark.asyncio
+async def test_content_store_lookup_coerces_invalid_status_code():
+    class Record:
+        def __init__(self, status_code):
+            self.payload = {"content": "hello",
+                            "meta": {"response_headers": '{"Content-Type": "text/plain"}',
+                                     "status_code": status_code}}
+
+    class Client:
+        def __init__(self, record):
+            self.record = record
+
+        async def scroll(self, **kwargs):
+            return [self.record], None
+
+    for stored, expected in [("200\r\nInjected: x", 200), ("201", 201), ("bogus", 200), (42, 200)]:
+        store = srv.ContentStore(Client(Record(stored)))
+        assert await store.lookup("https://example.com/") == (expected, {"Content-Type": "text/plain"}, b"hello")
+
+    custom_default = srv.ContentStore(Client(Record("bogus")), default_status=404)
+    assert await custom_default.lookup("https://example.com/") == (404, {"Content-Type": "text/plain"}, b"hello")
 
 
 async def connect_tunnel(loop: asyncio.AbstractEventLoop, proxy_host, proxy_port, target_host, target_port, alpn=None):

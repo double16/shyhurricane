@@ -41,6 +41,56 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
 
 logger = logging.getLogger(__name__)
 
+# RFC 7230 section 3.2.6 token: header names must be a non-empty token.
+# No ^/$ anchors: callers use fullmatch(), which (unlike match() with $)
+# rejects a trailing CR or LF, since $ matches just before a final newline.
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+def _is_safe_header(name: str, value: str) -> bool:
+    """Return True only for a header that can be serialized verbatim.
+
+    Names must be valid tokens. Values may contain HTAB, visible ASCII,
+    and obs-text (0x80-0xFF); CR, LF, NUL, other C0 controls, DEL, and
+    characters unencodable in iso-8859-1 are rejected so a stored header
+    cannot inject extra header lines into a replayed response.
+    """
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    if not _HEADER_NAME_RE.fullmatch(name):
+        return False
+    return all(ord(char) == 0x09 or 0x20 <= ord(char) <= 0x7E or 0x80 <= ord(char) <= 0xFF for char in value)
+
+
+def _coerce_status(status, default=200) -> int:
+    """Coerce a stored status to a safe HTTP status integer.
+
+    Accepts an int or a decimal string in the 100-599 range. Anything
+    else -- including CRLF-bearing strings, non-numeric values, bools,
+    floats, None, and out-of-range numbers -- falls back to ``default``
+    (itself validated, falling back to 200). Callers must interpolate
+    only the returned int into a status line or ``:status`` header.
+    """
+    def _parse(candidate):
+        if isinstance(candidate, bool):
+            return None
+        if isinstance(candidate, int):
+            return candidate
+        if isinstance(candidate, str):
+            try:
+                return int(candidate.strip(), 10)
+            except ValueError:
+                return None
+        return None
+
+    parsed = _parse(status)
+    if parsed is not None and 100 <= parsed <= 599:
+        return parsed
+    fallback = _parse(default)
+    if fallback is not None and 100 <= fallback <= 599:
+        return fallback
+    return 200
+
 
 #
 # Qdrant Store to serve up the indexed content.
@@ -78,7 +128,7 @@ class ContentStore:
         except Exception:
             headers = {}
 
-        status = meta.get("status_code", self.default_status)
+        status = _coerce_status(meta.get("status_code", self.default_status), default=self.default_status)
 
         transfer_encoding = next(
             (v for k, v in headers.items() if k.lower() == "content-transfer-encoding"), "")
@@ -532,16 +582,25 @@ class ReplayProxy:
         """
         HTTP/2 handling
         """
+        status = _coerce_status(status)
         # Build single response header block
         hdr_out: list[tuple[str, str]] = [(":status", str(status))]
         sent_ct = False
         for k, v in resp_headers.items():
-            lk = k.lower()
+            name = str(k)
+            value = str(v)
+            lk = name.lower()
             if lk in HOP:
+                continue
+            if not _is_safe_header(name, value):
+                # Drop corrupt stored headers rather than fail the whole
+                # response; h2 outbound validation does not reject CR/LF
+                # or control characters, so this check is the guard here.
+                logger.warning(f"dropping stored response header with invalid name or value: {name!r}")
                 continue
             if lk == "content-type":
                 sent_ct = True
-            hdr_out.append((lk, str(v)))
+            hdr_out.append((lk, value))
         if not sent_ct:
             hdr_out.append(("content-type", "application/octet-stream"))
 
@@ -689,16 +748,24 @@ class ReplayProxy:
             await writer.wait_closed()
             return
         status, hdrs, body = res
+        status = _coerce_status(status)
         reason = HTTPStatus(status).phrase if status in HTTPStatus._value2member_map_ else "OK"
         writer.write(f"HTTP/1.1 {status} {reason}\r\n".encode("ascii"))
         sent = set()
         for k, v in hdrs.items():
-            lk = k.lower()
+            name = str(k)
+            value = str(v)
+            lk = name.lower()
             if lk in HOP:
+                continue
+            if not _is_safe_header(name, value):
+                # Drop corrupt stored headers (e.g. embedded CRLF) instead
+                # of writing them verbatim; the rest of the response replays.
+                logger.warning(f"dropping stored response header with invalid name or value: {name!r}")
                 continue
             if lk == "content-type":
                 sent.add(lk)
-            writer.write(f"{k}: {v}\r\n".encode("iso-8859-1"))
+            writer.write(f"{name}: {value}\r\n".encode("iso-8859-1"))
         if "content-type" not in sent:
             writer.write(b"Content-Type: application/octet-stream\r\n")
         writer.write(f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii"))
