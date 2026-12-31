@@ -15,6 +15,16 @@ from shyhurricane.monitoring_qdrant import bounded_count
 from shyhurricane.persistent_queue import persistent_queue_counts
 
 
+@mcp_instance.custom_route('/health', methods=['GET'])
+async def health(request: Request) -> Response:
+    """Return a read-only liveness response without touching queues or dependencies."""
+    return Response(
+        status_code=200,
+        media_type="application/json",
+        content=json.dumps({"status": "ok"}),
+    )
+
+
 @mcp_instance.custom_route('/status', methods=['POST'])
 async def status(request: Request) -> Response:
     """

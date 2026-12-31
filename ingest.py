@@ -39,11 +39,12 @@ def main(argv=None) -> int:
         parser.error("--burp-xml cannot be combined with --katana or --csv")
     index_url = args.mcp_url.rstrip("/") + "/index"
     findings_url = args.mcp_url.rstrip("/") + "/findings"
+    health_url = args.mcp_url.rstrip("/") + "/health"
     try:
-        requests.post(index_url, data="{}").raise_for_status()
-        print(f"[✔] {index_url} verified", file=sys.stderr)
+        requests.get(health_url).raise_for_status()
+        print(f"[✔] {health_url} verified", file=sys.stderr)
     except Exception as error:
-        print(f"[✘] Error: {index_url}, {error}", file=sys.stderr)
+        print(f"[✘] Error: {health_url}, {error}", file=sys.stderr)
         return 1
 
     if args.katana:
