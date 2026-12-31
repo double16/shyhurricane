@@ -33,6 +33,19 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from shyhurricane.task_queue.types import TaskPool
 
+# Total attempts per ingest item for retryable graph-capture failures before
+# ack_failed; matches the four-attempt bound used for finding dependencies.
+MAX_INGEST_GRAPH_CAPTURE_ATTEMPTS = 4
+
+
+def _attempt_key(item):
+    """Hashable attempt-counter key for an ingest item (payloads are usually strings)."""
+    try:
+        hash(item)
+    except TypeError:
+        return repr(item)
+    return item
+
 
 def _wait_for_health(health_state, stop_event=None) -> bool:
     if stop_event is not None and stop_event.is_set():
@@ -74,6 +87,11 @@ def _ingest_worker(db: str, generator_config: GeneratorConfig, health_state=None
         pipeline: Pipeline = build_ingest_pipeline(db=db, generator_config=generator_config)
         logger.info(f"Index worker ready in PID {os.getpid()}, logging to {index_log_path}")
         queue_items = iter(persistent_queue_get(queue, shrink_count=1000, stop_event=stop_event))
+        # In-memory attempt counts for GraphCaptureError retries: the queue
+        # exposes no per-item delivery count, so nack re-delivers the same
+        # payload. Entries are removed on ack/ack_failed, so this stays bounded
+        # by the number of items currently retrying.
+        graph_capture_attempts = {}
         while _wait_for_health(health_state, stop_event):
             try:
                 item = next(queue_items)
@@ -111,6 +129,7 @@ def _ingest_worker(db: str, generator_config: GeneratorConfig, health_state=None
                         artifacts.close()
                     if input_text is not None:
                         queue.put(input_text)
+                    graph_capture_attempts.pop(_attempt_key(item), None)
                     queue.ack(item)
                     continue
                 output = pipeline.run({"input_router": {"text": input_text}})
@@ -137,18 +156,30 @@ def _ingest_worker(db: str, generator_config: GeneratorConfig, health_state=None
                             except Exception as exc:
                                 logger.warning("JavaScript analysis failed for %s: %s", doc.meta.get("url"), exc)
 
+                graph_capture_attempts.pop(_attempt_key(item), None)
                 queue.ack(item)
             except Exception as e:
                 cause = e
                 while cause is not None and not isinstance(cause, GraphCaptureError):
                     cause = cause.__cause__
                 if cause is not None:
-                    queue.nack(item)
-                    if stop_event is not None:
-                        stop_event.wait(1)
+                    key = _attempt_key(item)
+                    attempts = graph_capture_attempts.get(key, 0) + 1
+                    if attempts >= MAX_INGEST_GRAPH_CAPTURE_ATTEMPTS:
+                        graph_capture_attempts.pop(key, None)
+                        logger.warning(
+                            "Graph capture failed %d times for %s; marking ingest item failed",
+                            attempts, len(item))
+                        queue.ack_failed(item)
                     else:
-                        time.sleep(1)
+                        graph_capture_attempts[key] = attempts
+                        queue.nack(item)
+                        if stop_event is not None:
+                            stop_event.wait(1)
+                        else:
+                            time.sleep(1)
                 else:
+                    graph_capture_attempts.pop(_attempt_key(item), None)
                     queue.ack_failed(item)
                 url = None
                 try:

@@ -608,3 +608,142 @@ def test_ingest_worker_delivers_next_chunk_response(monkeypatch, tmp_path, enabl
     assert fetch.call_args.kwargs["open_world"] is enabled
     store.close.assert_called_once()
     pipeline.run.assert_not_called()
+
+
+class ScriptedPipeline:
+    """Pipeline failing with GraphCaptureError per text, per call, when True."""
+
+    def __init__(self, outcomes):
+        self.outcomes = {text: list(flags) for text, flags in outcomes.items()}
+        self.calls = []
+
+    def run(self, data):
+        text = data["input_router"]["text"]
+        self.calls.append(text)
+        if self.outcomes.get(text) and self.outcomes[text].pop(0):
+            raise web_resources.GraphCaptureError("disk unavailable")
+        return {"output": {"documents": []}}
+
+
+def _run_ingest(monkeypatch, queue, pipeline, items):
+    monkeypatch.setattr(web_resources.faulthandler, "register", lambda *args, **kwargs: None)
+    monkeypatch.setattr(web_resources, "get_ingest_queue", lambda db: queue)
+    monkeypatch.setattr(web_resources, "get_doc_type_queue", lambda db: Queue())
+    monkeypatch.setattr(web_resources, "get_log_path", lambda *args: None)
+    monkeypatch.setattr(web_resources, "build_ingest_pipeline", lambda **kwargs: pipeline)
+    monkeypatch.setattr(web_resources, "persistent_queue_get", lambda *args, **kwargs: finite_queue(items))
+    monkeypatch.setattr(web_resources.time, "sleep", lambda seconds: None)
+    web_resources._ingest_worker("db", object())
+
+
+def test_attempt_key_handles_hashable_and_unhashable_items():
+    assert web_resources._attempt_key("capture") == "capture"
+    assert web_resources._attempt_key(["capture"]) == repr(["capture"])
+
+
+def test_ingest_worker_ack_failed_after_bounded_graph_capture_attempts(monkeypatch):
+    max_attempts = web_resources.MAX_INGEST_GRAPH_CAPTURE_ATTEMPTS
+    queue = Queue()
+    pipeline = ScriptedPipeline({"bad": [True] * max_attempts})
+    _run_ingest(monkeypatch, queue, pipeline, ["bad"] * max_attempts + ["good"])
+
+    assert queue.failed == ["bad"]
+    assert queue.acked == ["good"]
+    assert queue.items == ["bad"] * (max_attempts - 1)
+    assert pipeline.calls == ["bad"] * max_attempts + ["good"]
+
+
+def test_ingest_worker_retries_transient_graph_capture_then_acks(monkeypatch):
+    queue = Queue()
+    pipeline = ScriptedPipeline({"flaky": [True, True]})
+    _run_ingest(monkeypatch, queue, pipeline, ["flaky", "flaky", "flaky", "good"])
+
+    assert queue.failed == []
+    assert queue.acked == ["flaky", "good"]
+    assert queue.items == ["flaky"] * 2
+
+
+def test_ingest_worker_attempt_counter_resets_after_success(monkeypatch):
+    max_attempts = web_resources.MAX_INGEST_GRAPH_CAPTURE_ATTEMPTS
+    queue = Queue()
+    # Fail once, succeed, then fail max_attempts - 1 times and succeed again:
+    # the second run must get a fresh budget instead of ack_failed early.
+    pipeline = ScriptedPipeline({"flaky": [True, False] + [True] * (max_attempts - 1) + [False]})
+    _run_ingest(monkeypatch, queue, pipeline,
+                ["flaky", "flaky"] + ["flaky"] * max_attempts)
+
+    assert queue.failed == []
+    assert queue.acked == ["flaky", "flaky"]
+    assert queue.items == ["flaky"] * max_attempts
+
+
+def test_ingest_worker_waits_on_stop_event_between_graph_capture_retries(monkeypatch):
+    queue = Queue()
+
+    class StopEvent:
+        def __init__(self):
+            self.waits = []
+
+        def is_set(self):
+            return False
+
+        def wait(self, timeout):
+            self.waits.append(timeout)
+            return False
+
+    stop = StopEvent()
+    pipeline = ScriptedPipeline({"flaky": [True]})
+    monkeypatch.setattr(web_resources.faulthandler, "register", lambda *args, **kwargs: None)
+    monkeypatch.setattr(web_resources, "get_ingest_queue", lambda db: queue)
+    monkeypatch.setattr(web_resources, "get_doc_type_queue", lambda db: Queue())
+    monkeypatch.setattr(web_resources, "get_log_path", lambda *args: None)
+    monkeypatch.setattr(web_resources, "build_ingest_pipeline", lambda **kwargs: pipeline)
+    monkeypatch.setattr(web_resources, "persistent_queue_get", lambda *args, **kwargs: finite_queue(["flaky", "flaky"]))
+    web_resources._ingest_worker("db", object(), stop_event=stop)
+
+    assert stop.waits == [1]
+    assert queue.failed == []
+    assert queue.acked == ["flaky"]
+
+
+def test_ingest_worker_retries_wrapped_graph_capture_error(monkeypatch):
+    queue = Queue()
+
+    class WrappedPipeline:
+        def run(self, data):
+            raise RuntimeError("pipeline failed") from web_resources.GraphCaptureError("disk unavailable")
+
+    _run_ingest(monkeypatch, queue, WrappedPipeline(), ["capture"])
+
+    assert queue.failed == []
+    assert queue.acked == []
+    assert queue.items == ["capture"]
+
+
+def test_ingest_worker_non_graph_capture_failure_clears_attempt_count(monkeypatch):
+    max_attempts = web_resources.MAX_INGEST_GRAPH_CAPTURE_ATTEMPTS
+    queue = Queue()
+
+    class MixedPipeline:
+        def __init__(self):
+            self.calls = []
+            # Fill the attempt budget minus one with GraphCaptureError failures,
+            # then fail with a non-GraphCaptureError, then fail with
+            # GraphCaptureError again. A stale attempt entry would make the
+            # final failure exhaust the budget and ack_failed prematurely.
+            self.outcomes = (
+                [web_resources.GraphCaptureError("disk unavailable")] * (max_attempts - 1)
+                + [RuntimeError("boom"), web_resources.GraphCaptureError("disk unavailable")]
+            )
+
+        def run(self, data):
+            self.calls.append(data["input_router"]["text"])
+            raise self.outcomes.pop(0)
+
+    pipeline = MixedPipeline()
+    _run_ingest(monkeypatch, queue, pipeline, ["capture"] * (max_attempts + 1))
+
+    assert queue.failed == ["capture"]
+    assert queue.acked == []
+    assert queue.items == ["capture"] * max_attempts
+    assert pipeline.calls == ["capture"] * (max_attempts + 1)

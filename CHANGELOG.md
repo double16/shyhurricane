@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Bound graph-capture retries in the ingest worker so a permanently failing item is marked failed instead of blocking later items.
 - Treat only explicit true-like boolean configuration values as enabled, so `OPEN_WORLD=off` and unrecognized values disable open-world access instead of enabling it.
 - Reject unsafe wordlist paths containing shell metacharacters in directory busting instead of interpolating them into a shell command.
 - Bound port scans so a slow scan no longer blocks the task-router worker indefinitely.
