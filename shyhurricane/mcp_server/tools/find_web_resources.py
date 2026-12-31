@@ -41,6 +41,7 @@ from shyhurricane.mcp_server import (
 )
 from shyhurricane.mcp_server.progress import progress_scope, report_progress
 from shyhurricane.mcp_server.tools.find_indexed_metadata import find_netloc_all as find_netloc
+from shyhurricane.mcp_server.tools.open_world import require_open_world
 from shyhurricane.predicate_search import candidate_filters, load_candidates, select_candidates
 from shyhurricane.qdrant_reads import retrieve_records, scroll_records, to_document
 from shyhurricane.rate_limit import RateLimitRequestsPerSecondField, get_rate_limit_requests_per_second
@@ -902,7 +903,7 @@ async def spider_website(
                            request_headers=request_headers,
                            rate_limit_requests_per_second=rate_limit_requests_per_second)
     server_ctx = await get_server_context()
-    assert server_ctx.open_world
+    require_open_world(server_ctx)
 
     url = url.strip()
     if await is_spider_time_recent(server_ctx, url):

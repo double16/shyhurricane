@@ -26,6 +26,7 @@ from shyhurricane.mcp_server import (
 from shyhurricane.mcp_server.progress import progress_scope, report_progress
 from shyhurricane.mcp_server.session_state import ensure_work_path
 from shyhurricane.mcp_server.tools.find_wordlists import find_wordlists_all as find_wordlists
+from shyhurricane.mcp_server.tools.open_world import require_open_world
 from shyhurricane.rate_limit import RateLimitRequestsPerSecondField, get_rate_limit_requests_per_second
 from shyhurricane.result_pages import Pagination, paged_results
 from shyhurricane.task_queue import DirBustingQueueItem, DirBustingResultItem
@@ -168,7 +169,7 @@ async def directory_buster(
                            timeout_seconds=timeout_seconds,
                            rate_limit_requests_per_second=rate_limit_requests_per_second)
     server_ctx = await get_server_context()
-    assert server_ctx.open_world
+    require_open_world(server_ctx)
 
     context_id = ctx.request_context.lifespan_context.app_context_id
 

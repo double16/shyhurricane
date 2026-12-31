@@ -16,6 +16,7 @@ from shyhurricane.mcp_server import (
     log_tool_history,
     mcp_instance,
 )
+from shyhurricane.mcp_server.tools.open_world import require_open_world
 from shyhurricane.result_pages import Pagination, paged_results, save_text
 from shyhurricane.task_queue import PortScanQueueItem
 from shyhurricane.task_queue.port_scan_worker import get_stored_port_scan_results
@@ -151,7 +152,7 @@ async def port_scan(
                            additional_hosts=additional_hosts, timeout_seconds=timeout_seconds, retry=retry)
 
     server_ctx = await get_server_context()
-    assert server_ctx.open_world
+    require_open_world(server_ctx)
     context_id = ctx.request_context.lifespan_context.app_context_id
 
     port_scan_queue: Queue = server_ctx.task_queue
