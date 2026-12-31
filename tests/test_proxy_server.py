@@ -1351,3 +1351,174 @@ async def test_connect_https_h2_big_body(proxy_server):
 
     assert got_status == 200
     assert len(body) == 70000
+
+
+@pytest.mark.asyncio
+async def test_content_store_lookup_skips_malformed_records_and_serves_next():
+    class Record:
+        def __init__(self, payload):
+            self.payload = payload
+
+    class Client:
+        def __init__(self, records):
+            self.records = records
+            self.calls = []
+
+        async def scroll(self, **kwargs):
+            self.calls.append(kwargs)
+            return self.records, None
+
+    malformed = [
+        Record({"meta": {"status_code": 200}}),  # missing content
+        Record({"content": "bad"}),  # missing meta
+        Record({"content": "bad", "meta": "not-a-dict"}),
+        Record(None),  # payload not a dict
+        Record({"content": 123, "meta": {}}),  # content not str/bytes
+    ]
+    good = Record({"content": "hello", "meta": {"response_headers": '{"Content-Type": "text/plain"}',
+                                                "status_code": 201}})
+
+    client = Client(malformed + [good])
+    assert await srv.ContentStore(client).lookup("https://example.com/") == (
+        201, {"Content-Type": "text/plain"}, b"hello")
+    assert client.calls[0]["limit"] == 10
+
+    assert await srv.ContentStore(Client(malformed)).lookup("https://example.com/") is None
+
+
+@pytest.mark.asyncio
+async def test_content_store_lookup_handles_bytes_and_non_dict_headers():
+    class Record:
+        def __init__(self, payload):
+            self.payload = payload
+
+    class Client:
+        def __init__(self, record):
+            self.record = record
+
+        async def scroll(self, **kwargs):
+            return [self.record], None
+
+    assert await srv.ContentStore(Client(Record({"content": b"raw-bytes", "meta": {}}))).lookup(
+        "https://example.com/") == (200, {}, b"raw-bytes")
+    assert await srv.ContentStore(Client(Record(
+        {"content": b"not!!base64", "meta": {"response_headers": '{"Content-Transfer-Encoding": "base64"}'}}))).lookup(
+        "https://example.com/") == (200, {}, b"not!!base64")
+    assert await srv.ContentStore(Client(Record(
+        {"content": "hello", "meta": {"response_headers": '["not-a-dict"]'}}))).lookup(
+        "https://example.com/") == (200, {}, b"hello")
+
+
+@pytest.mark.asyncio
+async def test_content_store_recommend_urls_skips_malformed_records(monkeypatch):
+    class Record:
+        def __init__(self, payload):
+            self.payload = payload
+
+    async def fake_scroll_qdrant_collection(**kwargs):
+        yield Record({})
+        yield Record({"meta": "not-a-dict"})
+        yield Record({"meta": {"url": "https://example.com/no-netloc"}})
+        yield Record({"meta": {"netloc": "example.com:443"}})
+        yield Record({"meta": {"netloc": "example.com:443", "url": "https://example.com/good"}})
+        yield Record({"meta": {"netloc": "example.com:443", "url": "https://example.com/good/child"}})
+
+    monkeypatch.setattr(srv, "scroll_qdrant_collection", fake_scroll_qdrant_collection)
+    store = srv.ContentStore(object())
+
+    assert await store.recommend_urls("https://example.com/good") == {
+        "https://example.com/good", "https://example.com/good/child"}
+
+
+@pytest.mark.asyncio
+async def test_content_store_recommend_urls_skips_malformed_domains(monkeypatch):
+    class Record:
+        def __init__(self, payload):
+            self.payload = payload
+
+    async def fake_scroll_qdrant_collection(**kwargs):
+        yield Record(None)
+        yield Record({})
+        yield Record({"meta": {"url": "https://example.com/no-netloc"}})
+        yield Record({"meta": {"netloc": "bad host!!", "url": "https://bad.example.com/"}})
+        yield Record({"meta": {"netloc": "example.com:443", "url": "https://example.com/"}})
+
+    monkeypatch.setattr(srv, "scroll_qdrant_collection", fake_scroll_qdrant_collection)
+    store = srv.ContentStore(object())
+
+    assert await store.recommend_urls("not a url") == {"https://example.com:443"}
+
+
+@pytest.mark.asyncio
+async def test_content_store_recommend_urls_skips_malformed_cached_metas():
+    store = srv.ContentStore(object())
+    store.recommend_urls_cache["example.com:443"] = [
+        "not-a-dict",
+        {"netloc": 443, "url": "https://example.com/bad-type"},
+        {"netloc": "", "url": "https://example.com/empty"},
+        {"netloc": "example.com:443", "url": ""},
+        {"netloc": "example.com:443", "url": "https://example.com/cached"},
+    ]
+
+    assert await store.recommend_urls("https://example.com/cached") == {"https://example.com/cached"}
+
+
+@pytest.mark.asyncio
+async def test_handle_500_does_not_leak_exception_details(monkeypatch, caplog):
+    async def fail_response(*args, **kwargs):
+        raise RuntimeError("KeyError('content') secret-detail")
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"GET http://example.com/error HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    reader.feed_eof()
+    writer = DummyWriter()
+    proxy = srv.ReplayProxy(DummyStore({}), ca=object())
+    monkeypatch.setattr(srv.ReplayProxy, "write_http11_response", fail_response)
+
+    with caplog.at_level(logging.ERROR, logger=srv.__name__):
+        await proxy.handle(reader, writer)
+
+    response = bytes(writer.data)
+    assert b"HTTP/1.1 500 Internal Server Error" in response
+    assert b"Internal Server Error\n" in response
+    assert b"secret-detail" not in response
+    assert b"KeyError" not in response
+    assert b"proxy error:" not in response
+    assert any(record.exc_info for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_connect_rejects_invalid_host_without_leaking_error_details():
+    class BadCA:
+        def mint_ctx_for_host(self, host):
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+
+    writer = await run_connect(
+        srv.ReplayProxy(DummyStore({}), BadCA()), "../../evil:443",
+        b"GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n")
+
+    assert b"HTTP/1.1 500 Internal Server Error" in writer.data
+    assert b"invalid host" not in writer.data
+    assert b"proxy error:" not in writer.data
+
+
+@pytest.mark.asyncio
+async def test_handle_h2_connection_500_does_not_leak_exception_details():
+    class BrokenStore(DummyStore):
+        async def lookup(self, url: str, method: str = "GET"):
+            raise RuntimeError("KeyError('content') secret-detail")
+
+    writer = await run_h2_request(
+        BrokenStore({}),
+        [
+            (":method", "GET"),
+            (":authority", "example.com"),
+            (":scheme", "https"),
+            (":path", "/error"),
+        ],
+    )
+
+    assert writer.transport.data
+    assert b"secret-detail" not in writer.transport.data
+    assert b"KeyError" not in writer.transport.data
+    assert b"proxy error:" not in writer.transport.data

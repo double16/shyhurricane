@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Skip malformed stored records in the replay proxy instead of crashing, and return generic 500 responses without exception details.
 - Fix `site:` netloc matching raising on bare IPv6 addresses, including zone IDs.
 - Record findings with invalid targets as queue failures instead of silently acknowledging them.
 - Verify Qdrant identity during native-database readiness and retry launches when allocated ports are taken before the child binds.

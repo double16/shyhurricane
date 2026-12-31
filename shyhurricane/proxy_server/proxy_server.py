@@ -101,6 +101,15 @@ class ContentStore:
         self.default_status = default_status
         self.recommend_urls_cache = TTLCache(maxsize=100, ttl=60)
 
+    @staticmethod
+    def _record_meta(record):
+        """Return a record's meta dict, or None for malformed stored records."""
+        payload = getattr(record, "payload", None)
+        if not isinstance(payload, dict):
+            return None
+        meta = payload.get("meta")
+        return meta if isinstance(meta, dict) else None
+
     async def lookup(self, url: str, method: str = "GET") -> Optional[Tuple[int, Dict[str, str], bytes]]:
         filters = qm.Filter(
             must=[
@@ -112,37 +121,47 @@ class ContentStore:
         records, *_ = await self.qdrant_client.scroll(
             collection_name="content",
             scroll_filter=filters,
-            limit=1,
+            limit=10,
             with_payload=["content", "meta"],
             with_vectors=False,
             order_by=qm.OrderBy(key="meta.timestamp_float", direction=qm.Direction.DESC),
         )
-        if not records:
-            return None
+        for record in records:
+            payload = getattr(record, "payload", None)
+            if not isinstance(payload, dict):
+                continue
+            if "content" not in payload or "meta" not in payload:
+                continue
+            body_text = payload["content"]
+            meta = payload["meta"]
+            if not isinstance(meta, dict) or not isinstance(body_text, (str, bytes)):
+                continue
 
-        body_text = records[0].payload["content"]
-        meta = records[0].payload["meta"]
-
-        try:
-            headers = json.loads(meta.get("response_headers") or "{}")
-        except Exception:
-            headers = {}
-
-        status = _coerce_status(meta.get("status_code", self.default_status), default=self.default_status)
-
-        transfer_encoding = next(
-            (v for k, v in headers.items() if k.lower() == "content-transfer-encoding"), "")
-        if str(transfer_encoding).lower() == "base64":
             try:
-                body = base64.b64decode(body_text)
+                headers = json.loads(meta.get("response_headers") or "{}")
             except Exception:
-                body = (body_text or "").encode("utf-8", errors="replace")
-            headers = {k: v for k, v in headers.items() if k.lower() != "content-transfer-encoding"}
-        else:
-            # FIXME: check encoding in Content-Type
-            body = (body_text or "").encode("utf-8", errors="replace")
+                headers = {}
+            if not isinstance(headers, dict):
+                headers = {}
 
-        return status, {str(k): str(v) for k, v in headers.items()}, body
+            status = _coerce_status(meta.get("status_code", self.default_status), default=self.default_status)
+
+            transfer_encoding = next(
+                (v for k, v in headers.items() if k.lower() == "content-transfer-encoding"), "")
+            if str(transfer_encoding).lower() == "base64":
+                try:
+                    body = base64.b64decode(body_text)
+                except Exception:
+                    body = body_text if isinstance(body_text, bytes) else (body_text or "").encode(
+                        "utf-8", errors="replace")
+                headers = {k: v for k, v in headers.items() if k.lower() != "content-transfer-encoding"}
+            else:
+                # FIXME: check encoding in Content-Type
+                body = body_text if isinstance(body_text, bytes) else (body_text or "").encode(
+                    "utf-8", errors="replace")
+
+            return status, {str(k): str(v) for k, v in headers.items()}, body
+        return None
 
     async def recommend_urls(self, requested_url: str) -> Set[str]:
         netloc = set()
@@ -169,9 +188,11 @@ class ContentStore:
                                                              newest_limit=1000):
                     if len(metadatas) >= 1000:
                         break
-                    metadatas.append(record.payload["meta"])
+                    meta = self._record_meta(record)
+                    if meta is not None:
+                        metadatas.append(meta)
                 self.recommend_urls_cache[cache_key] = metadatas
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             requested_url_parsed = None
             domains_only = True
             metadatas = []
@@ -193,14 +214,24 @@ class ContentStore:
                                                              newest_limit=10000):
                     if len(metadatas) >= 10000:
                         break
-                    metadatas.append(record.payload["meta"])
+                    meta = self._record_meta(record)
+                    if meta is not None:
+                        metadatas.append(meta)
                 self.recommend_urls_cache['domains'] = metadatas
 
         for md in metadatas:
-            netloc.add(md["netloc"])
-            if domains_only:
+            if not isinstance(md, dict):
                 continue
-            url = md["url"]
+            netloc_value = md.get("netloc")
+            if not isinstance(netloc_value, str) or not netloc_value:
+                continue
+            if domains_only:
+                netloc.add(netloc_value)
+                continue
+            url = md.get("url")
+            if not isinstance(url, str) or not url:
+                continue
+            netloc.add(netloc_value)
             urls_in_domain.add(url)
             if requested_url_parsed:
                 try:
@@ -210,7 +241,13 @@ class ContentStore:
                 except ValueError:
                     pass
 
-        return urls_with_path or urls_in_domain or set(map(lambda e: parse_target_info(e).to_url(), netloc))
+        recommended = set()
+        for value in netloc:
+            try:
+                recommended.add(parse_target_info(value).to_url())
+            except (ValueError, TypeError, AttributeError):
+                continue
+        return urls_with_path or urls_in_domain or recommended
 
 
 _DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
@@ -692,10 +729,10 @@ class ReplayProxy:
                         except TimeoutError:
                             pass
                         except Exception as e:
-                            error_body = f"proxy error: {e}\n".encode()
-                            logger.info(f"proxy HTTP/2 500 {error_body.decode()}")
+                            logger.error("proxy HTTP/2 500", exc_info=e)
                             await ReplayProxy._h2_send_response(conn, reader, transport, event.stream_id, 500,
-                                                                {"content-type": "text/plain"}, error_body)
+                                                                {"content-type": "text/plain"},
+                                                                b"Internal Server Error\n")
                         finally:
                             # Politely end the connection and flush; then **stop reading**
                             conn.close_connection()  # send GOAWAY
@@ -836,7 +873,7 @@ class ReplayProxy:
             logger.error(f"proxy {url}", exc_info=e)
             try:
                 logger.info(f"proxy HTTP/1.1 500 {url}")
-                await ReplayProxy.send_simple(writer, 500, f"proxy error: {e}\n".encode())
+                await ReplayProxy.send_simple(writer, 500, b"Internal Server Error\n")
             except Exception:
                 pass
 
