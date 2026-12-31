@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Record findings with invalid targets as queue failures instead of silently acknowledging them.
 - Verify Qdrant identity during native-database readiness and retry launches when allocated ports are taken before the child binds.
 - Reject type-malformed Nuclei findings with HTTP 400 instead of crashing with HTTP 500 during rendering.
 - Reject active scanning tools (spidering, directory busting, port scanning) with an explicit error when open-world access is disabled, instead of relying on an assert that `PYTHONOPTIMIZE` strips.

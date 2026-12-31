@@ -62,7 +62,7 @@ def save_finding_worker(ctx: FindingContext, item: SaveFindingQueueItem):
         fingerprint = finding_fingerprint(item.target, item.markdown)
     except ValueError:
         logger.error(f"Finding has invalid target: {item.target}")
-        return
+        raise
 
     with finding_save_lock(ctx.lock_path):
         existing = ctx.stores["finding"].filter_documents(filters={
