@@ -253,6 +253,11 @@ async def validate_wordlist(ctx: Context, wordlist: str) -> Union[str, None]:
         elif wordlist in wordlist_results:
             logger.info("Validated wordlist %s", wordlist)
         else:
+            # Intentional fallback (shyhurricane-wuo): when no exact filename
+            # match exists, use the last wordlist found. Some LLMs do not
+            # reliably select a wordlist, so scanning with any discovered
+            # wordlist is preferable to failing. Do not change to None/default
+            # without re-checking LLM behaviour.
             original_wordlist = wordlist
             for found_wordlist in wordlist_results:
                 wordlist = found_wordlist
