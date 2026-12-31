@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Skip malformed Katana entries instead of discarding the whole batch, so valid entries are no longer lost.
 - Drop stored response headers with CRLF, control characters, or invalid names when replaying through the proxy,
   preventing response splitting while replaying the remaining headers.
 - Reject invalid SNI and CONNECT hosts when minting proxy certificates, so traversal payloads no longer write
