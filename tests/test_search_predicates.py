@@ -57,6 +57,13 @@ def test_invalid_predicate_values(query):
     ("127.0.0.1", "http://127.0.0.1/", True),
     ("127.0.0.1", "http://x.127.0.0.1/", False),
     ("[::1]:8080", "http://[::1]:8080/", True),
+    ("::1", "http://[::1]/", True),
+    ("::1:8080", "http://[::1]:8080/", True),
+    ("::1:8080", "http://[::1]:443/", False),
+    ("::1", "http://[::2]/", False),
+    ("fe80::1%eth0", "http://[fe80::1%eth0]/", True),
+    ("[fe80::1%eth0]:8080", "http://[fe80::1%eth0]:8080/", True),
+    ("example.com:abc", "http://example.com/", False),
     ("example.com", "", False),
 ])
 def test_site_matching(site, url, matches):
@@ -68,11 +75,53 @@ def test_site_matching(site, url, matches):
     ("[::1]:8080", "[::1]:8080", True),
     ("[::1]", "::1:443", True),
     ("[::1]:8080", "::1:443", False),
+    # Bare IPv6 without a port matches only predicates without an explicit port.
+    ("[::1]", "::1", True),
+    ("[::1]:8080", "::1", False),
+    ("::1", "[::1]", True),
+    ("::1", "[::1]:8080", True),
+    ("::1", "::1", True),
+    # A bare final decimal group is a port: "::1:8080" is "::1" on port 8080.
+    ("::1:8080", "[::1]:8080", True),
+    ("::1:8080", "::1:8080", True),
+    ("::1:8080", "[::1]:443", False),
+    ("[::1]", "[::1]:443", True),
+    ("[2001:db8::1]:8443", "2001:db8::1:8443", True),
+    ("[2001:db8::1]", "2001:db8::1", True),
+    # Non-matching IPv6 returns False instead of raising.
+    ("[::1]", "2001:db8::1", False),
+    ("[::1]:8080", "2001:db8::1:8080", False),
+    ("[::1]", "[::2]", False),
+    # Zone IDs, bare and bracketed.
+    ("[fe80::1%eth0]", "fe80::1%eth0", True),
+    ("[fe80::1%eth0]", "[fe80::1%eth0]", True),
+    ("[fe80::1%eth0]:8080", "fe80::1%eth0:8080", True),
+    ("[fe80::1%eth0]:8080", "fe80::1%eth0", False),
+    ("fe80::1%eth0", "[fe80::1%eth0]:8080", True),
+    ("[fe80::1%eth0]", "fe80::2%eth0", False),
+    # IPv4 and hostname regression cases.
+    ("127.0.0.1", "127.0.0.1", True),
+    ("127.0.0.1", "127.0.0.1:8080", True),
+    ("127.0.0.1:8080", "127.0.0.1", False),
+    ("127.0.0.1:8080", "127.0.0.1:8080", True),
+    ("127.0.0.1", "127.0.0.2", False),
+    ("example.com", "example.com", True),
+    ("example.com:8080", "example.com", False),
+    ("example.com:8080", "example.com:8080", True),
+    ("example.com", "sub.example.com:443", True),
     ("https://example.com/app/", "example.com:9443", True),
     ("example.com", "otherexample.com:443", False),
 ])
 def test_site_network_scope_ignores_path_and_scheme(site, netloc, matches):
     assert Predicate("site", site).matches_netloc(netloc) is matches
+
+
+@pytest.mark.parametrize("netloc", [
+    "", "::", "a:b:c", "example.com:abc", "example.com:99999", "[::1", "[::1]:abc", "::1:", "fe80::1%eth0:abc",
+])
+def test_matches_netloc_malformed_returns_false(netloc):
+    assert Predicate("site", "[::1]:8080").matches_netloc(netloc) is False
+    assert Predicate("site", "example.com").matches_netloc(netloc) is False
 
 
 @pytest.mark.parametrize(("operator", "value", "meta", "mime", "matches"), [

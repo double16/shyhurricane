@@ -11,6 +11,35 @@ HTTP_TYPES = {"html", "javascript", "css", "xml", "json", "network", "forms", "c
 TOKEN = re.compile(r"""(?:[^\s"']|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')+""")
 
 
+def _is_ipv6(value: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(value), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _normalize_netloc(netloc: str) -> str:
+    """Normalize a netloc to a form ``urlsplit`` can parse as host[:port].
+
+    Bracketed IPv6 (``[::1]``, ``[::1]:8080``) is returned unchanged and a
+    bare IPv6 address is bracketed, including zone IDs (``fe80::1%eth0``).
+    A bare ``host:port`` split is used only when the part before the final
+    colon is itself a valid IPv6 address and the final part is a decimal
+    port, preserving the legacy treatment of ``::1:8080`` as ``::1`` on
+    port 8080 even though ``::1:8080`` is also a valid IPv6 address. Other
+    values (hostnames, IPv4, single-colon host:port) are returned
+    unchanged; malformed values are left for the caller's ValueError guard.
+    """
+    if netloc.startswith("[") or ":" not in netloc:
+        return netloc
+    host, separator, port = netloc.rpartition(":")
+    if separator and port.isdigit() and _is_ipv6(host):
+        return f"[{host}]:{port}"
+    if _is_ipv6(netloc):
+        return f"[{netloc}]"
+    return netloc
+
+
 @dataclass(frozen=True)
 class Predicate:
     operator: str
@@ -18,30 +47,47 @@ class Predicate:
     exclude: bool = False
 
     def matches_netloc(self, netloc: str) -> bool:
-        """Match site host/port scope against stored network locations, including bare IPv6."""
-        target = urlsplit(self.value if "://" in self.value else f"//{self.value}")
-        host, _, port = netloc.rpartition(":")
-        if ":" in host and not host.startswith("["):
-            netloc = f"[{host}]:{port}"
-        return Predicate("site", target.netloc).matches({"url": f"http://{netloc}/"})
+        """Match site host/port scope against stored network locations, including bare IPv6.
+
+        A netloc without a port (``::1``, ``example.com``) is matched as if
+        on the default HTTP port, so a predicate with an explicit port does
+        not match it. A bare IPv6 string with a final decimal group is read
+        as host:port (``::1:8080`` is ``::1`` on port 8080); a bare address
+        without such a split (``::1``) is the host alone. Malformed
+        netlocs return False instead of raising.
+        """
+        try:
+            target = urlsplit(self.value if "://" in self.value else f"//{self.value}")
+            return Predicate("site", _normalize_netloc(target.netloc)).matches(
+                {"url": f"http://{_normalize_netloc(netloc)}/"}
+            )
+        except ValueError:
+            return False
 
     def matches(self, meta: dict, response_mime: str | None = None) -> bool:
         url = urlsplit(meta.get("url", ""))
         if self.operator == "site":
-            target = urlsplit(self.value if "://" in self.value else f"//{self.value}")
-            host, wanted = (url.hostname or "").lower(), target.hostname.lower()
             try:
-                ipaddress.ip_address(wanted)
-                host_match = host == wanted
+                target = urlsplit(self.value if "://" in self.value else f"//{self.value}")
+                if "://" not in self.value and not target.path:
+                    target = urlsplit(f"//{_normalize_netloc(target.netloc)}")
+                host, wanted = (url.hostname or "").lower(), (target.hostname or "").lower()
+                port = url.port or {"https": 443, "http": 80}.get(url.scheme)
+                target_port = target.port
             except ValueError:
-                host_match = host == wanted or host.endswith(f".{wanted}")
-            port = url.port or {"https": 443, "http": 80}.get(url.scheme)
-            match = (
-                host_match
-                and (target.port is None or target.port == port)
-                and (not target.scheme or target.scheme == url.scheme)
-                and (not target.path or url.path.startswith(target.path))
-            )
+                match = False
+            else:
+                try:
+                    ipaddress.ip_address(wanted)
+                    host_match = host == wanted
+                except ValueError:
+                    host_match = bool(wanted) and (host == wanted or host.endswith(f".{wanted}"))
+                match = (
+                    host_match
+                    and (target_port is None or target_port == port)
+                    and (not target.scheme or target.scheme == url.scheme)
+                    and (not target.path or url.path.startswith(target.path))
+                )
         elif self.operator == "inurl":
             match = self.value in meta.get("url", "")
         elif self.operator == "filetype":
