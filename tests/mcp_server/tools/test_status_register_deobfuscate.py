@@ -44,6 +44,18 @@ async def get_status_server_context():
 
 
 @pytest.mark.asyncio
+async def test_health_returns_ok_without_server_context(monkeypatch):
+    async def forbidden_get_server_context():
+        raise AssertionError("health check must not touch server context or queues")
+
+    monkeypatch.setattr(status_tool, "get_server_context", forbidden_get_server_context)
+    response = await status_tool.health(None)
+    assert response.status_code == 200
+    assert response.media_type == "application/json"
+    assert json.loads(response.body) == {"status": "ok"}
+
+
+@pytest.mark.asyncio
 async def test_status_aggregates_counts_and_metadata(monkeypatch):
     monkeypatch.setattr(status_tool, "get_server_context", get_status_server_context)
     monkeypatch.setattr(status_tool, "persistent_queue_counts", AsyncMock(return_value=queue_counts(4, 5)))

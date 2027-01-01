@@ -454,6 +454,59 @@ def extract_targets(d: Dict[str, Any]) -> List[str]:
 
 
 #
+# validation
+#
+
+def _validate_string_fields(d: Dict[str, Any], *keys: str) -> None:
+    for key in keys:
+        value = d.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"nuclei finding field {key!r} must be a string")
+
+
+def _validate_string_list(info: Dict[str, Any], key: str) -> None:
+    value = info.get(key)
+    if value is not None and (not isinstance(value, list) or any(not isinstance(item, str) for item in value)):
+        raise ValueError(f"nuclei finding field 'info.{key}' must be a list of strings")
+
+
+def _validate_nuclei_finding(d: Any) -> None:
+    """Reject wrong-typed fields with ValueError, which the /findings caller maps to HTTP 400.
+
+    Rendering calls .get()/.lower()/.strip() and joins list fields, so wrong types would
+    otherwise raise AttributeError/TypeError or silently corrupt output (e.g. joining a
+    string tag character by character). Tolerated: absent/None fields, numeric ports,
+    non-dict info.classification and info.metadata (renderers already guard those),
+    and any matcher-status value.
+    """
+    if not isinstance(d, dict):
+        raise ValueError("nuclei finding must be an object")
+    info = d.get("info")
+    if info is not None and not isinstance(info, dict):
+        raise ValueError("nuclei finding field 'info' must be an object")
+    info = info or {}
+    _validate_string_fields(
+        d,
+        "template-id", "type", "timestamp", "url", "matched-at", "host", "ip", "scheme",
+        "template-url", "template-path", "curl-command", "request", "response", "matcher-name",
+    )
+    port = d.get("port")
+    if port is not None and (isinstance(port, bool) or not isinstance(port, (str, int))):
+        raise ValueError("nuclei finding field 'port' must be a string or integer")
+    _validate_string_fields(info, "name", "severity", "description")
+    author = info.get("author")
+    if author is not None and not isinstance(author, str) and not (
+            isinstance(author, list) and all(isinstance(item, str) for item in author)):
+        raise ValueError("nuclei finding field 'info.author' must be a string or list of strings")
+    _validate_string_list(info, "tags")
+    _validate_string_list(info, "reference")
+    extracted = d.get("extracted-results")
+    if extracted is not None and (not isinstance(extracted, list) or any(
+            isinstance(item, bool) or not isinstance(item, (str, int, float)) for item in extracted)):
+        raise ValueError("nuclei finding field 'extracted-results' must be a list of scalars")
+
+
+#
 # rendering
 #
 
@@ -484,6 +537,7 @@ def header_block(d: Dict[str, Any]) -> str:
 
 
 def finding_to_markdown(d: Dict[str, Any], max_chars: int, show_binary: bool) -> str:
+    _validate_nuclei_finding(d)
     parts = [header_block(d), ""]
     sections = [
         ("## Issue summary", issue_summary(d)),
@@ -521,6 +575,7 @@ def nuclei_finding_to_markdown(
       - targets: List[str]
       - markdown: str
     """
+    _validate_nuclei_finding(finding)
     title = to_title(finding)
     targets = extract_targets(finding)
     md = finding_to_markdown(finding, max_chars=max_chars, show_binary=show_binary)
@@ -535,5 +590,10 @@ def nuclei_finding_to_markdown(
 
 
 def is_nuclei_finding(d: Dict[str, Any]) -> bool:
-    return all(filter(lambda e: e in d, ["template-id", "info"])) and any(
-        filter(lambda e: e in d, ["url", "matched-at", "host"]))
+    if not isinstance(d, dict):
+        return False
+    return (
+        isinstance(d.get("template-id"), str)
+        and isinstance(d.get("info"), dict)
+        and any(isinstance(d.get(key), str) for key in ("url", "matched-at", "host"))
+    )

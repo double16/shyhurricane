@@ -136,11 +136,14 @@ def test_save_finding_worker_generates_title_and_disables_bad_log_path(tmp_path)
     assert ctx.finding_log_path is None
 
 
-def test_save_finding_worker_ignores_invalid_target(tmp_path):
+def test_save_finding_worker_raises_for_invalid_target(tmp_path, caplog):
     ctx = make_context(tmp_path)
 
-    save_finding_worker(ctx, SaveFindingQueueItem("not a target", "# markdown", "Title"))
+    with caplog.at_level("ERROR", logger="shyhurricane.task_queue.finding_worker"):
+        with pytest.raises(ValueError):
+            save_finding_worker(ctx, SaveFindingQueueItem("not a target", "# markdown", "Title"))
 
+    assert "Finding has invalid target: not a target" in caplog.text
     assert ctx.stores["finding"].written == []
     assert ctx.doc_type_queue.items == []
 

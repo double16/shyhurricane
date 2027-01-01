@@ -1,3 +1,4 @@
+import json
 import unittest
 
 from shyhurricane.utils import coerce_to_list, coerce_to_dict
@@ -36,6 +37,51 @@ class CoerceToListTests(unittest.TestCase):
         self.assertEqual([1, 2, 3], coerce_to_list(s, int))
         s = "a,b,c"
         self.assertRaises(ValueError, coerce_to_list, s, int)
+
+    def test_malformed_json_array_string_raises_value_error(self):
+        with self.assertRaises(ValueError) as ctx:
+            coerce_to_list("[abc]", int)
+        # Unified error, not the bare JSONDecodeError leaking from json.loads.
+        self.assertNotIsInstance(ctx.exception, json.JSONDecodeError)
+        self.assertIn("[abc]", str(ctx.exception))
+
+        with self.assertRaisesRegex(ValueError, r"Invalid JSON array string"):
+            coerce_to_list("[abc]")  # str element_type does not rescue malformed JSON
+
+    def test_malformed_comma_separated_string_raises_value_error_naming_input(self):
+        with self.assertRaisesRegex(ValueError, r"80,abc"):
+            coerce_to_list("80,abc", int)
+        with self.assertRaises(ValueError):
+            coerce_to_list("   ", int)
+
+    def test_malformed_stringified_value_raises_value_error(self):
+        class Dummy:
+            def __str__(self) -> str:
+                return "x,y"
+
+        with self.assertRaises(ValueError):
+            coerce_to_list(Dummy(), int)
+
+    def test_coercion_type_error_is_wrapped_as_value_error(self):
+        class BadType:
+            def __call__(self, part):
+                raise TypeError("boom")
+
+        with self.assertRaises(ValueError):
+            coerce_to_list("a,b", BadType())
+
+    def test_valid_inputs_are_unchanged(self):
+        # JSON array elements are returned unchanged, even with element_type=int.
+        self.assertEqual([80, "443"], coerce_to_list('[80, "443"]', int))
+        self.assertEqual([], coerce_to_list("[]", int))
+        self.assertEqual([80, 443], coerce_to_list("80,443", int))
+        self.assertEqual([80, 443], coerce_to_list([80, 443], int))
+        self.assertEqual([80], coerce_to_list(80, int))
+        self.assertEqual([], coerce_to_list(None))
+        self.assertEqual([], coerce_to_list(""))
+        # Comma-separated strings with the default str element_type do not raise.
+        self.assertEqual(["80", "abc"], coerce_to_list("80,abc"))
+        self.assertEqual(["80", " 443"], coerce_to_list("80, 443"))
 
     def test_non_iterable_non_list_value_is_stringified_and_split(self):
         class Dummy:

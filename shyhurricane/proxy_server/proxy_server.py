@@ -7,7 +7,10 @@
 #
 import asyncio
 import base64
+import html
+import ipaddress
 import json
+import re
 import ssl
 import contextlib
 import logging
@@ -15,7 +18,7 @@ from asyncio import Server
 from http import HTTPStatus
 from os import PathLike
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Set, Iterable
+from typing import Dict, Optional, Tuple, Set, Iterable, Union
 
 from cachetools import TTLCache
 from cryptography.hazmat._oid import ExtendedKeyUsageOID
@@ -39,6 +42,56 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
 
 logger = logging.getLogger(__name__)
 
+# RFC 7230 section 3.2.6 token: header names must be a non-empty token.
+# No ^/$ anchors: callers use fullmatch(), which (unlike match() with $)
+# rejects a trailing CR or LF, since $ matches just before a final newline.
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+def _is_safe_header(name: str, value: str) -> bool:
+    """Return True only for a header that can be serialized verbatim.
+
+    Names must be valid tokens. Values may contain HTAB, visible ASCII,
+    and obs-text (0x80-0xFF); CR, LF, NUL, other C0 controls, DEL, and
+    characters unencodable in iso-8859-1 are rejected so a stored header
+    cannot inject extra header lines into a replayed response.
+    """
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    if not _HEADER_NAME_RE.fullmatch(name):
+        return False
+    return all(ord(char) == 0x09 or 0x20 <= ord(char) <= 0x7E or 0x80 <= ord(char) <= 0xFF for char in value)
+
+
+def _coerce_status(status, default=200) -> int:
+    """Coerce a stored status to a safe HTTP status integer.
+
+    Accepts an int or a decimal string in the 100-599 range. Anything
+    else -- including CRLF-bearing strings, non-numeric values, bools,
+    floats, None, and out-of-range numbers -- falls back to ``default``
+    (itself validated, falling back to 200). Callers must interpolate
+    only the returned int into a status line or ``:status`` header.
+    """
+    def _parse(candidate):
+        if isinstance(candidate, bool):
+            return None
+        if isinstance(candidate, int):
+            return candidate
+        if isinstance(candidate, str):
+            try:
+                return int(candidate.strip(), 10)
+            except ValueError:
+                return None
+        return None
+
+    parsed = _parse(status)
+    if parsed is not None and 100 <= parsed <= 599:
+        return parsed
+    fallback = _parse(default)
+    if fallback is not None and 100 <= fallback <= 599:
+        return fallback
+    return 200
+
 
 #
 # Qdrant Store to serve up the indexed content.
@@ -48,6 +101,15 @@ class ContentStore:
         self.qdrant_client = qdrant_client
         self.default_status = default_status
         self.recommend_urls_cache = TTLCache(maxsize=100, ttl=60)
+
+    @staticmethod
+    def _record_meta(record):
+        """Return a record's meta dict, or None for malformed stored records."""
+        payload = getattr(record, "payload", None)
+        if not isinstance(payload, dict):
+            return None
+        meta = payload.get("meta")
+        return meta if isinstance(meta, dict) else None
 
     async def lookup(self, url: str, method: str = "GET") -> Optional[Tuple[int, Dict[str, str], bytes]]:
         filters = qm.Filter(
@@ -60,37 +122,47 @@ class ContentStore:
         records, *_ = await self.qdrant_client.scroll(
             collection_name="content",
             scroll_filter=filters,
-            limit=1,
+            limit=10,
             with_payload=["content", "meta"],
             with_vectors=False,
             order_by=qm.OrderBy(key="meta.timestamp_float", direction=qm.Direction.DESC),
         )
-        if not records:
-            return None
+        for record in records:
+            payload = getattr(record, "payload", None)
+            if not isinstance(payload, dict):
+                continue
+            if "content" not in payload or "meta" not in payload:
+                continue
+            body_text = payload["content"]
+            meta = payload["meta"]
+            if not isinstance(meta, dict) or not isinstance(body_text, (str, bytes)):
+                continue
 
-        body_text = records[0].payload["content"]
-        meta = records[0].payload["meta"]
-
-        try:
-            headers = json.loads(meta.get("response_headers") or "{}")
-        except Exception:
-            headers = {}
-
-        status = meta.get("status_code", self.default_status)
-
-        transfer_encoding = next(
-            (v for k, v in headers.items() if k.lower() == "content-transfer-encoding"), "")
-        if str(transfer_encoding).lower() == "base64":
             try:
-                body = base64.b64decode(body_text)
+                headers = json.loads(meta.get("response_headers") or "{}")
             except Exception:
-                body = (body_text or "").encode("utf-8", errors="replace")
-            headers = {k: v for k, v in headers.items() if k.lower() != "content-transfer-encoding"}
-        else:
-            # FIXME: check encoding in Content-Type
-            body = (body_text or "").encode("utf-8", errors="replace")
+                headers = {}
+            if not isinstance(headers, dict):
+                headers = {}
 
-        return status, {str(k): str(v) for k, v in headers.items()}, body
+            status = _coerce_status(meta.get("status_code", self.default_status), default=self.default_status)
+
+            transfer_encoding = next(
+                (v for k, v in headers.items() if k.lower() == "content-transfer-encoding"), "")
+            if str(transfer_encoding).lower() == "base64":
+                try:
+                    body = base64.b64decode(body_text)
+                except Exception:
+                    body = body_text if isinstance(body_text, bytes) else (body_text or "").encode(
+                        "utf-8", errors="replace")
+                headers = {k: v for k, v in headers.items() if k.lower() != "content-transfer-encoding"}
+            else:
+                # FIXME: check encoding in Content-Type
+                body = body_text if isinstance(body_text, bytes) else (body_text or "").encode(
+                    "utf-8", errors="replace")
+
+            return status, {str(k): str(v) for k, v in headers.items()}, body
+        return None
 
     async def recommend_urls(self, requested_url: str) -> Set[str]:
         netloc = set()
@@ -117,9 +189,11 @@ class ContentStore:
                                                              newest_limit=1000):
                     if len(metadatas) >= 1000:
                         break
-                    metadatas.append(record.payload["meta"])
+                    meta = self._record_meta(record)
+                    if meta is not None:
+                        metadatas.append(meta)
                 self.recommend_urls_cache[cache_key] = metadatas
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             requested_url_parsed = None
             domains_only = True
             metadatas = []
@@ -141,14 +215,24 @@ class ContentStore:
                                                              newest_limit=10000):
                     if len(metadatas) >= 10000:
                         break
-                    metadatas.append(record.payload["meta"])
+                    meta = self._record_meta(record)
+                    if meta is not None:
+                        metadatas.append(meta)
                 self.recommend_urls_cache['domains'] = metadatas
 
         for md in metadatas:
-            netloc.add(md["netloc"])
-            if domains_only:
+            if not isinstance(md, dict):
                 continue
-            url = md["url"]
+            netloc_value = md.get("netloc")
+            if not isinstance(netloc_value, str) or not netloc_value:
+                continue
+            if domains_only:
+                netloc.add(netloc_value)
+                continue
+            url = md.get("url")
+            if not isinstance(url, str) or not url:
+                continue
+            netloc.add(netloc_value)
             urls_in_domain.add(url)
             if requested_url_parsed:
                 try:
@@ -158,7 +242,72 @@ class ContentStore:
                 except ValueError:
                     pass
 
-        return urls_with_path or urls_in_domain or set(map(lambda e: parse_target_info(e).to_url(), netloc))
+        recommended = set()
+        for value in netloc:
+            try:
+                recommended.add(parse_target_info(value).to_url())
+            except (ValueError, TypeError, AttributeError):
+                continue
+        return urls_with_path or urls_in_domain or recommended
+
+
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+
+
+def _normalize_cert_host(host) -> Tuple[str, Optional[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]]:
+    """Validate and normalize a host for certificate minting.
+
+    Accepts a DNS name, an IPv4 literal, or an IPv6 literal (bare or
+    bracketed, as produced by split_authority). Returns (normalized_host,
+    ip_address) where ip_address is None for DNS names. Raises ValueError
+    for anything else, including path separators, ``..``, empty labels,
+    underscores, control characters, and overlong names.
+    """
+    if not isinstance(host, str) or not host:
+        raise ValueError(f"invalid host for certificate minting: {host!r}")
+    if any(ord(char) <= 32 or ord(char) == 127 for char in host) or "/" in host or "\\" in host:
+        raise ValueError(f"invalid host for certificate minting: {host!r}")
+    if host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]") and len(host) >= 3):
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+        inner = host[1:-1]
+        if not inner or "%" in inner:
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+        try:
+            address = ipaddress.IPv6Address(inner)
+        except ValueError:
+            raise ValueError(f"invalid host for certificate minting: {host!r}") from None
+        return str(address), address
+    if ":" in host:
+        if "%" in host:
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+        try:
+            address = ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ValueError(f"invalid host for certificate minting: {host!r}") from None
+        return str(address), address
+    if len(host) > 253:
+        raise ValueError(f"invalid host for certificate minting: {host!r}")
+    labels = host.split(".")
+    if any(not label or len(label) > 63 or not _DNS_LABEL_RE.match(label) for label in labels):
+        raise ValueError(f"invalid host for certificate minting: {host!r}")
+    if all(label.isdigit() for label in labels):
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ValueError:
+            raise ValueError(f"invalid host for certificate minting: {host!r}") from None
+        return str(address), address
+    return host, None
+
+
+def _cert_paths_for_host(cert_dir, host: str) -> Tuple[Path, Path]:
+    """Resolve cert/key paths for a validated host, contained in cert_dir."""
+    root = Path(cert_dir).resolve()
+    cert_path = (root / f"{host}.pem").resolve()
+    key_path = (root / f"{host}.key").resolve()
+    if cert_path.parent != root or key_path.parent != root:
+        raise ValueError(f"certificate path for host {host!r} escapes cert_dir")
+    return cert_path, key_path
 
 
 def have_cryptography() -> bool:
@@ -236,16 +385,18 @@ class CertAuthority:
             f.write(cert.public_bytes(serialization.Encoding.PEM))
 
     def mint_ctx_for_host(self, host: str) -> ssl.SSLContext:
-        if host in self._contexts:
-            return self._contexts[host]
+        # Validate before any cache lookup or file access: SNI/CONNECT hosts
+        # are attacker-controlled and must not be able to escape cert_dir.
+        normalized, ip_address = _normalize_cert_host(host)
+        if normalized in self._contexts:
+            return self._contexts[normalized]
+        cert_path, key_path = _cert_paths_for_host(self.cert_dir, normalized)
         from cryptography import x509
         from cryptography.x509.oid import NameOID
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.hazmat.primitives.serialization import load_pem_private_key
         import datetime
-        cert_path = Path(self.cert_dir, f"{host}.pem")
-        key_path = Path(self.cert_dir, f"{host}.key")
         with open(self.ca_key, "rb") as f:
             ca_key = load_pem_private_key(f.read(), password=None)
         with open(self.ca_cert, "rb") as f:
@@ -253,8 +404,11 @@ class CertAuthority:
 
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         now = datetime.datetime.now(datetime.UTC)
-        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
-        san = x509.SubjectAlternativeName([x509.DNSName(host)])
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, normalized)])
+        if ip_address is not None:
+            san = x509.SubjectAlternativeName([x509.IPAddress(ip_address)])
+        else:
+            san = x509.SubjectAlternativeName([x509.DNSName(normalized)])
         cert = (
             x509.CertificateBuilder()
             .subject_name(subject).issuer_name(ca_cert.subject)
@@ -278,13 +432,16 @@ class CertAuthority:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self._tune_ctx_for_h2(ctx)
         ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
-        self._contexts[host] = ctx
+        self._contexts[normalized] = ctx
         return ctx
 
     def _sni_cb(self, sslobj: ssl.SSLObject, server_name: str, ctx: ssl.SSLContext):
         host = server_name or "localhost"
         try:
             sslobj.context = self.mint_ctx_for_host(host)
+        except ValueError as exc:
+            # Invalid SNI: keep the base context and write no files.
+            logger.warning(f"refusing to mint cert for invalid SNI host {server_name!r}: {exc}")
         except Exception:
             pass
 
@@ -346,44 +503,76 @@ class ReplayProxy:
         return headers
 
     @staticmethod
-    async def read_body_http11(reader: asyncio.StreamReader, headers: Dict[str, str]) -> bytes:
-        # Drain body for POST/PUT. Nuclei typically uses Content-Length; handle chunked minimally.
-        body = b""
+    async def _body_chunks(reader: asyncio.StreamReader, headers: Dict[str, str], chunk_size: int = 65536):
+        """Yield request-body bytes in bounded slices, consuming the whole body.
+
+        Streaming keeps memory flat regardless of body size: callers either
+        discard each slice (the replay proxy never uses request bodies) or
+        join slices only when a body is genuinely needed. Nothing is failed
+        or truncated on oversize bodies; malformed size lines and EOF stop
+        the stream, matching the previous tolerant behaviour.
+        """
         lowered = {k.lower(): v for k, v in headers.items()}
         te = lowered.get("transfer-encoding", "").lower()
         if "chunked" in te:
             while True:
                 line = await ReplayProxy.read_line(reader)
                 if not line:
-                    break
-                size_str = line.strip().split(b";", 1)[0]
+                    return
                 try:
-                    size = int(size_str, 16)
+                    size = int(line.strip().split(b";", 1)[0], 16)
                 except Exception:
-                    break
+                    return
                 if size == 0:
                     # consume trailing CRLF and optional trailer headers
                     _ = await ReplayProxy.read_line(reader)
-                    break
-                chunk = await reader.readexactly(size)
-                body += chunk
+                    return
+                remaining = size
+                while remaining > 0:
+                    chunk = await reader.read(min(chunk_size, remaining))
+                    if not chunk:
+                        return
+                    remaining -= len(chunk)
+                    yield chunk
                 _ = await ReplayProxy.read_line(reader)  # CRLF after chunk
-        else:
-            try:
-                clen = int(lowered.get("content-length", "0"))
-            except Exception:
-                clen = 0
-            if clen > 0:
-                body = await reader.readexactly(clen)
-        return body
+            return
+        try:
+            remaining = int(lowered.get("content-length", "0"))
+        except Exception:
+            remaining = 0
+        while remaining > 0:
+            chunk = await reader.read(min(chunk_size, remaining))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+            yield chunk
+
+    @staticmethod
+    async def read_body_http11(reader: asyncio.StreamReader, headers: Dict[str, str],
+                               chunk_size: int = 65536) -> bytes:
+        """Collect a request body in bounded chunks (callers that only need it)."""
+        return b"".join([chunk async for chunk in ReplayProxy._body_chunks(reader, headers, chunk_size)])
+
+    @staticmethod
+    async def drain_body_http11(reader: asyncio.StreamReader, headers: Dict[str, str],
+                                chunk_size: int = 65536) -> int:
+        """Consume and discard a request body in bounded chunks; return bytes discarded."""
+        total = 0
+        async for chunk in ReplayProxy._body_chunks(reader, headers, chunk_size):
+            total += len(chunk)
+        return total
 
     @staticmethod
     def not_found_html(url: str, recommended_urls: Iterable[str]) -> str:
-        html = f"<html><head><title>Not Found</title></head>\n<body><h1>Not Found</h1><p>{url} not found. Try one of these:</p><ul>\n"
+        page = (
+            "<html><head><title>Not Found</title></head>\n"
+            f"<body><h1>Not Found</h1><p>{html.escape(url, quote=True)} not found. Try one of these:</p><ul>\n"
+        )
         for ru in recommended_urls:
-            html += f'<li><a href="{ru}">{ru}</a></li>\n'
-        html += "</ul></body></html>\n"
-        return html
+            escaped_ru = html.escape(ru, quote=True)
+            page += f'<li><a href="{escaped_ru}">{escaped_ru}</a></li>\n'
+        page += "</ul></body></html>\n"
+        return page
 
     @staticmethod
     async def send_simple(writer: asyncio.StreamWriter, status: int, body: bytes):
@@ -435,16 +624,25 @@ class ReplayProxy:
         """
         HTTP/2 handling
         """
+        status = _coerce_status(status)
         # Build single response header block
         hdr_out: list[tuple[str, str]] = [(":status", str(status))]
         sent_ct = False
         for k, v in resp_headers.items():
-            lk = k.lower()
+            name = str(k)
+            value = str(v)
+            lk = name.lower()
             if lk in HOP:
+                continue
+            if not _is_safe_header(name, value):
+                # Drop corrupt stored headers rather than fail the whole
+                # response; h2 outbound validation does not reject CR/LF
+                # or control characters, so this check is the guard here.
+                logger.warning(f"dropping stored response header with invalid name or value: {name!r}")
                 continue
             if lk == "content-type":
                 sent_ct = True
-            hdr_out.append((lk, str(v)))
+            hdr_out.append((lk, value))
         if not sent_ct:
             hdr_out.append(("content-type", "application/octet-stream"))
 
@@ -498,7 +696,6 @@ class ReplayProxy:
         try:
             # We handle a single request (typical nuclei flow). If you need multiplexing, extend this loop.
             request: Dict[str, str] = {}
-            body_buf = b""
 
             while True:
                 data = await reader.read(65535)
@@ -508,8 +705,9 @@ class ReplayProxy:
                     if isinstance(event, RequestReceived):
                         request = {k.lower(): v for k, v in event.headers}
                     elif isinstance(event, DataReceived):
-                        # Collect POST/PUT data (not used for lookup by default)
-                        body_buf += event.data
+                        # Discard POST/PUT data as frames arrive (not used for
+                        # lookup); acknowledging keeps flow control moving
+                        # without buffering the whole body in memory.
                         conn.acknowledge_received_data(len(event.data), event.stream_id)
                     elif isinstance(event, StreamEnded):
                         try:
@@ -536,10 +734,10 @@ class ReplayProxy:
                         except TimeoutError:
                             pass
                         except Exception as e:
-                            error_body = f"proxy error: {e}\n".encode()
-                            logger.info(f"proxy HTTP/2 500 {error_body.decode()}")
+                            logger.error("proxy HTTP/2 500", exc_info=e)
                             await ReplayProxy._h2_send_response(conn, reader, transport, event.stream_id, 500,
-                                                                {"content-type": "text/plain"}, error_body)
+                                                                {"content-type": "text/plain"},
+                                                                b"Internal Server Error\n")
                         finally:
                             # Politely end the connection and flush; then **stop reading**
                             conn.close_connection()  # send GOAWAY
@@ -573,9 +771,9 @@ class ReplayProxy:
             return
         method, path, _ = parts[0].upper(), parts[1], parts[2]
         headers = await ReplayProxy.read_headers(reader)
-        # Read and discard body for POST/PUT
+        # Stream and discard body for POST/PUT (never buffered in full)
         if method in ("POST", "PUT", "PATCH"):
-            _ = await ReplayProxy.read_body_http11(reader, headers)
+            await ReplayProxy.drain_body_http11(reader, headers)
 
         url = f"https://{host}{path}"
         await ReplayProxy.write_http11_response(url, method, writer, store)
@@ -592,16 +790,24 @@ class ReplayProxy:
             await writer.wait_closed()
             return
         status, hdrs, body = res
+        status = _coerce_status(status)
         reason = HTTPStatus(status).phrase if status in HTTPStatus._value2member_map_ else "OK"
         writer.write(f"HTTP/1.1 {status} {reason}\r\n".encode("ascii"))
         sent = set()
         for k, v in hdrs.items():
-            lk = k.lower()
+            name = str(k)
+            value = str(v)
+            lk = name.lower()
             if lk in HOP:
+                continue
+            if not _is_safe_header(name, value):
+                # Drop corrupt stored headers (e.g. embedded CRLF) instead
+                # of writing them verbatim; the rest of the response replays.
+                logger.warning(f"dropping stored response header with invalid name or value: {name!r}")
                 continue
             if lk == "content-type":
                 sent.add(lk)
-            writer.write(f"{k}: {v}\r\n".encode("iso-8859-1"))
+            writer.write(f"{name}: {value}\r\n".encode("iso-8859-1"))
         if "content-type" not in sent:
             writer.write(b"Content-Type: application/octet-stream\r\n")
         writer.write(f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii"))
@@ -631,10 +837,13 @@ class ReplayProxy:
 
             if method == "CONNECT":
                 _ = await ReplayProxy.read_headers(reader)  # drain CONNECT headers
+                host, _port = split_authority(target)
+                # Mint (and validate) before acknowledging: an invalid host
+                # falls through to the outer handler, which returns 500 and
+                # closes the connection without a 200 or any file write.
+                leaf_ctx = self.ca.mint_ctx_for_host(host)
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await ReplayProxy.drain_with_timeout(writer)
-                host, _port = split_authority(target)
-                leaf_ctx = self.ca.mint_ctx_for_host(host)
                 tls_reader, tls_writer, alpn = await ReplayProxy.upgrade_to_tls(reader, writer, leaf_ctx)
                 is_tls = True
                 if alpn == "h2":
@@ -654,9 +863,9 @@ class ReplayProxy:
                 host = next((v for k, v in headers.items() if k.lower() == "host"), "")
                 url = f"http://{host}{target}"
 
-            # Drain body for POST/PUT/PATCH over plain HTTP
+            # Stream and discard body for POST/PUT/PATCH over plain HTTP
             if method in ("POST", "PUT", "PATCH"):
-                _ = await ReplayProxy.read_body_http11(reader, headers)
+                await ReplayProxy.drain_body_http11(reader, headers)
 
             await ReplayProxy.write_http11_response(url, method, writer, self.store)
 
@@ -669,7 +878,7 @@ class ReplayProxy:
             logger.error(f"proxy {url}", exc_info=e)
             try:
                 logger.info(f"proxy HTTP/1.1 500 {url}")
-                await ReplayProxy.send_simple(writer, 500, f"proxy error: {e}\n".encode())
+                await ReplayProxy.send_simple(writer, 500, b"Internal Server Error\n")
             except Exception:
                 pass
 

@@ -168,12 +168,15 @@ def test_task_router_dispatches_all_known_items(monkeypatch):
     monkeypatch.setattr(task_queue, "FindingContext", FindingContext)
     monkeypatch.setattr(task_queue, "spider_worker",
                         lambda item, ingest_queue, result_queue: calls.append(("spider", item.uri)))
+    port_stop_events = []
     monkeypatch.setattr(task_queue, "port_scan_worker",
-                        lambda ctx, item, result_queue: calls.append(("port", item.targets)))
+                        lambda ctx, item, result_queue, stop_event=None: (
+                            calls.append(("port", item.targets)), port_stop_events.append(stop_event)))
     monkeypatch.setattr(task_queue, "dir_busting_worker",
                         lambda item, ingest_queue, result_queue: calls.append(("dir", item.uri)))
     monkeypatch.setattr(task_queue, "save_finding_worker", lambda ctx, item: calls.append(("finding", item.title)))
 
+    stop_event = Event()
     task_queue._task_router(
         db="db",
         ingest_queue_path="/tmp/ingest",
@@ -183,10 +186,12 @@ def test_task_router_dispatches_all_known_items(monkeypatch):
         dir_busting_result_queue=FakeQueue(),
         generator_config="generator",
         log_timestamp="202610051234",
+        stop_event=stop_event,
     )
 
     assert ("spider", "https://example.com") in calls
     assert ("port", ["example.com"]) in calls
+    assert port_stop_events and all(event is stop_event for event in port_stop_events)
     assert ("dir", "https://example.com") in calls
     assert ("finding", "Title") in calls
     assert calls.count(("port_warm",)) == 1
@@ -320,3 +325,120 @@ def test_scan_finding_maintenance_during_router_iterations(monkeypatch, mode):
     if mode == "failed":
         assert "failed" in calls
         assert "ack" not in calls
+
+
+def _run_router_with_real_scan_queue(monkeypatch, tmp_path, item):
+    """Run the real finding worker against a real scan-finding queue.
+
+    FindingContext is replaced with in-memory stores/embedders/splitters so no
+    Qdrant is needed; ``save_finding_worker`` and ``retry_finding`` stay real,
+    so the router's ack/ack_failed decision is exercised end to end.
+    """
+    from dataclasses import replace as dataclass_replace
+
+    import shyhurricane.task_queue.finding_worker as finding_worker
+    from shyhurricane.persistent_queue import open_persistent_queue
+    from shyhurricane.queue_failures import inspect_failures
+
+    monkeypatch.setattr(finding_worker, "submit_document", Mock())
+
+    class Store:
+        def __init__(self):
+            self.written = []
+            self.documents = {}
+
+        def filter_documents(self, filters):
+            return [doc for doc in self.documents.values()
+                    if doc.meta.get("finding_fingerprint") == filters["value"]]
+
+        def write_documents(self, documents, policy):
+            self.written.append((documents, policy))
+            self.documents.update({doc.id: doc for doc in documents})
+
+    class DocTypeQueue:
+        def __init__(self):
+            self.items = []
+
+        def put(self, item):
+            self.items.append(item)
+
+    class Embedder:
+        def run(self, documents):
+            return {"documents": [dataclass_replace(doc, embedding=[1.0, 2.0]) for doc in documents]}
+
+    class Splitter:
+        def run(self, documents):
+            return {"documents": documents}
+
+    class TitleGenerator:
+        def run(self, documents):
+            return {"documents": documents}
+
+    store = Store()
+    shared_doc_type_queue = DocTypeQueue()
+
+    class FakeFindingContext:
+        def __init__(self, db, generator_config, embedder_cache, doc_type_queue, log_timestamp=None):
+            self.db = db
+            self.stores = {"finding": store}
+            self.embedders = {"finding": Embedder()}
+            self.splitters = {"finding": Splitter()}
+            # The router supplies its own (faked) doc_type_queue; record handoff
+            # puts in the shared queue instead so the test can observe them.
+            self.doc_type_queue = shared_doc_type_queue
+            self.gen_title = TitleGenerator()
+            self.finding_log_path = None
+            self.lock_path = tmp_path / "save.lock"
+
+        def warm_up(self):
+            pass
+
+    scan_queue = open_persistent_queue(str(tmp_path / "queues" / "scan_finding_queue"), auto_resume=False)
+    scan_queue.put(item)
+    try:
+        class TaskQueue:
+            def __init__(self):
+                self.count = 0
+
+            def get(self, timeout):
+                self.count += 1
+                if self.count == 1:
+                    raise Empty
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(task_queue.faulthandler, "register", lambda *args: None)
+        monkeypatch.setattr(task_queue.atexit, "register", lambda *args: None)
+        monkeypatch.setattr(task_queue, "open_persistent_queue", lambda *args, **kwargs: FakeQueue())
+        monkeypatch.setattr(task_queue, "get_doc_type_queue", lambda db: FakeQueue())
+        monkeypatch.setattr(task_queue, "get_scan_finding_queue", lambda db: scan_queue)
+        monkeypatch.setattr(task_queue, "FindingContext", FakeFindingContext)
+
+        task_queue._task_router("db", "/tmp/ingest", TaskQueue(), FakeQueue(), FakeQueue(), FakeQueue(),
+                                "generator")
+        return store, shared_doc_type_queue, inspect_failures(tmp_path)
+    finally:
+        scan_queue.close()
+
+
+def test_router_ack_failed_for_invalid_target_finding(monkeypatch, tmp_path):
+    item = SaveFindingQueueItem("not a target", "# markdown", "Title")
+
+    store, doc_type_queue, failures = _run_router_with_real_scan_queue(monkeypatch, tmp_path, item)
+
+    assert store.written == []
+    assert doc_type_queue.items == []
+    assert len(failures) == 1
+    assert failures[0]["queue"] == "scan_findings"
+    assert failures[0]["status"] == 9
+    assert failures[0]["error_type"] == "ValueError"
+    assert failures[0]["attempts"] == 1
+
+
+def test_router_acks_valid_finding(monkeypatch, tmp_path):
+    item = SaveFindingQueueItem("https://example.com/path", "# markdown", "Title")
+
+    store, doc_type_queue, failures = _run_router_with_real_scan_queue(monkeypatch, tmp_path, item)
+
+    assert len(store.written) == 2  # Initial save and completed handoff marker.
+    assert len(doc_type_queue.items) == 1
+    assert failures == []

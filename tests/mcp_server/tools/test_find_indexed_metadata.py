@@ -122,6 +122,22 @@ async def test_find_hosts_filters_domain_and_port(indexed_metadata):
 
 
 @pytest.mark.asyncio
+async def test_find_indexed_metadata_port_zero_is_host_scoped(indexed_metadata):
+    # Port 0 must not widen to a wildcard query returning all records
+    # (including other.test); it scopes to example.com with no port filter,
+    # exactly like a negative or >65535 port.
+    result = await metadata.find_netloc(None, "example.com:0")
+    assert result.network_locations == ["api.example.com:8443", "www.example.com:443"]
+    assert "other.test:80" not in result.network_locations
+
+    domains = await metadata.find_domains(None, "example.com:0")
+    assert domains.domains == ["example.com"]
+
+    hosts = await metadata.find_hosts(None, "example.com:0")
+    assert hosts.hosts == ["api.example.com", "www.example.com"]
+
+
+@pytest.mark.asyncio
 async def test_find_netloc_filters_domain_without_port(indexed_metadata):
     result = await metadata.find_netloc(None, "example.com")
 

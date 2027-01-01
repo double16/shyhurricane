@@ -256,6 +256,70 @@ async def test_save_finding_api_rejects_bad_input(monkeypatch, content_type):
     assert not ctx.finding_queue.items
 
 
+def nuclei_record(**overrides):
+    record = {
+        "template-id": "tpl",
+        "type": "http",
+        "url": "https://example.com/path",
+        "host": "example.com",
+        "info": {"name": "Example Finding", "severity": "high", "tags": ["xss"]},
+    }
+    record.update(overrides)
+    return record
+
+
+@pytest.mark.asyncio
+async def test_save_finding_api_accepts_well_formed_nuclei_record(monkeypatch):
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+
+    response = await findings.save_finding_api(
+        FakeRequest("application/json", [json.dumps(nuclei_record()).encode()])
+    )
+
+    assert response.status_code == 201
+    assert len(ctx.finding_queue.items) == 1
+    assert ctx.finding_queue.items[0].title == "Example Finding on https://example.com/path"
+    assert "Tags: xss" in ctx.finding_queue.items[0].markdown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [
+    nuclei_record(info="oops"),
+    nuclei_record(info=["oops"]),
+    nuclei_record(type=1),
+    nuclei_record(timestamp=123456),
+    nuclei_record(info={"name": "Example", "tags": "xss"}),
+    nuclei_record(info={"name": "Example", "reference": "https://example.com/ref"}),
+    nuclei_record(info={"name": "Example", "severity": 5}),
+])
+async def test_save_finding_api_rejects_malformed_nuclei_records(monkeypatch, record):
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+
+    response = await findings.save_finding_api(
+        FakeRequest("application/json", [json.dumps(record).encode()])
+    )
+
+    assert response.status_code == 400
+    assert not ctx.finding_queue.items
+
+
+@pytest.mark.asyncio
+async def test_save_finding_api_rejects_nuclei_batch_containing_malformed_record(monkeypatch):
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+    body = "\n".join([
+        json.dumps(nuclei_record()),
+        json.dumps(nuclei_record(type=1)),
+    ])
+
+    response = await findings.save_finding_api(FakeRequest("application/json", [body.encode()]))
+
+    assert response.status_code == 400
+    assert not ctx.finding_queue.items
+
+
 @pytest.mark.asyncio
 async def test_all_findings_are_saved_and_last_page_has_no_more(monkeypatch):
     from shyhurricane.mcp_server.tools.get_result_page import get_result_page

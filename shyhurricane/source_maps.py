@@ -42,6 +42,11 @@ def _cached_map(store, map_url: str) -> str | None:
 
 
 def _fetch_map(map_url: str, request_headers: dict) -> str | None:
+    # Design decision (shyhurricane-a5b): TLS verification is intentionally
+    # disabled. Assessment targets include staging environments with
+    # self-signed certificates, and disabling verification for target fetches
+    # is desired throughout this project. Callers gate this fetch on
+    # open-world access; do not add verify=True without re-examining that.
     headers = {key: value for key, value in request_headers.items()
                if key.lower() in {"authorization", "cookie", "user-agent"}}
     try:

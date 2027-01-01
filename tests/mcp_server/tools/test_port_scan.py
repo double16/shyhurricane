@@ -2,6 +2,7 @@ import queue
 import time
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 import shyhurricane.mcp_server.tools.port_scan as port_scan
 from shyhurricane.utils import PortScanResults
@@ -115,8 +116,8 @@ async def test_port_scan_queues_work_and_returns_matching_result(monkeypatch):
         Ctx(),
         hostnames="example.com",
         ports=[80],
-        port_range_low=100,
-        port_range_high=90,
+        port_range_low=90,
+        port_range_high=100,
         additional_hosts={"example.com": "127.0.0.1"},
         timeout_seconds=30,
     )
@@ -209,3 +210,100 @@ async def test_port_scan_pages_do_not_repeat_work_and_keep_completion_separate(m
     assert last.pagination.next_page_token is None
     assert (await get_result_page(None, first.nmap_xml_page_token)).result.text == "<nmaprun/>"
     assert len(server_context.task_queue.items) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_ports", [
+    0, -1, 99999,
+    [0], [-1], [99999], [80, 99999], [65536],
+    ["abc"], ["80", "http"], "abc", "80,abc", "80,,443", "1-100", "[0]", "[80, 99999]",
+    [80.5], [True], [None],
+])
+async def test_port_scan_rejects_invalid_ports_without_queueing(monkeypatch, bad_ports):
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+
+    with pytest.raises(ToolError, match="port"):
+        await port_scan.port_scan(Ctx(), hostnames="example.com", ports=bad_ports, timeout_seconds=30)
+
+    assert ctx.task_queue.items == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ports,expected", [
+    ([1, 65535], ["1", "65535"]),
+    ("1,65535", ["1", "65535"]),
+    ("[1, 65535]", ["1", "65535"]),
+    (["80", "443"], ["80", "443"]),
+    ("80", ["80"]),
+    (80, ["80"]),
+])
+async def test_port_scan_accepts_boundary_and_string_ports(monkeypatch, ports, expected):
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+
+    result = await port_scan.port_scan(Ctx(), hostnames="example.com", ports=ports, timeout_seconds=30)
+
+    assert ctx.task_queue.items[0].ports == expected
+    assert result.ports == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("low,high,expected", [
+    (80, 80, "80-80"),
+    (90, 100, "90-100"),
+    (1, 65535, "1-65535"),
+    (100, None, "100-65535"),
+    (None, 50, "1-50"),
+])
+async def test_port_scan_accepts_valid_ranges(monkeypatch, low, high, expected):
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+
+    await port_scan.port_scan(
+        Ctx(), hostnames="example.com", port_range_low=low, port_range_high=high, timeout_seconds=30
+    )
+
+    assert ctx.task_queue.items[0].ports == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("low,high", [(100, 50), (2, 1), (65535, 1)])
+async def test_port_scan_rejects_reversed_range_without_queueing(monkeypatch, low, high):
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+
+    with pytest.raises(ToolError, match="port_range_low"):
+        await port_scan.port_scan(
+            Ctx(), hostnames="example.com", port_range_low=low, port_range_high=high, timeout_seconds=30
+        )
+
+    assert ctx.task_queue.items == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("low,high", [(0, 100), (100, 65536), (99999, None), (None, 0), ("80", 90)])
+async def test_port_scan_rejects_out_of_range_range_bounds_without_queueing(monkeypatch, low, high):
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+
+    with pytest.raises(ToolError, match="port_range"):
+        await port_scan.port_scan(
+            Ctx(), hostnames="example.com", port_range_low=low, port_range_high=high, timeout_seconds=30
+        )
+
+    assert ctx.task_queue.items == []
+
+
+@pytest.mark.asyncio
+async def test_port_scan_accepts_hostname_via_ip_addresses(monkeypatch):
+    # The worker passes targets straight to nmap and hostnames are valid
+    # targets there, so filter_hosts_and_addresses is kept for ip_addresses:
+    # a hostname in this parameter is queued as a target, not dropped.
+    ctx = ServerContext()
+    patch_context(monkeypatch, ctx)
+
+    result = await port_scan.port_scan(Ctx(), ip_addresses="example.com", timeout_seconds=30)
+
+    assert ctx.task_queue.items[0].targets == ["example.com"]
+    assert result.ip_addresses == ["example.com"]

@@ -493,18 +493,20 @@ class QueryExpander:
         if self.include_original_query:
             expanded_list.insert(0, query)
 
-        # apply targets
-        expanded_with_targets = []
-        if targets:
+        # apply targets: one variant per target, with every placeholder
+        # substituted cumulatively so a query containing both placeholders
+        # never retains the other placeholder.
+        target_list = list(targets) if targets else []
+        if target_list:
+            expanded_with_targets = []
             for expanded_query in expanded_list:
-                placeholder_found = False
-                for placeholder in self.target_placeholders:
-                    if placeholder in expanded_query:
-                        for target in targets:
-                            # set here in case targets is empty
-                            placeholder_found = True
-                            expanded_with_targets.append(expanded_query.replace(placeholder, target))
-                if not placeholder_found:
+                if any(placeholder in expanded_query for placeholder in self.target_placeholders):
+                    for target in target_list:
+                        substituted = expanded_query
+                        for placeholder in self.target_placeholders:
+                            substituted = substituted.replace(placeholder, target)
+                        expanded_with_targets.append(substituted)
+                else:
                     expanded_with_targets.append(expanded_query)
         else:
             expanded_with_targets = expanded_list

@@ -1,5 +1,6 @@
 import io
 import json
+import socket
 from unittest.mock import MagicMock
 
 import pytest
@@ -139,7 +140,20 @@ def test_neo4j_configuration(monkeypatch, tmp_path):
     config = (tmp_path / "conf" / "neo4j.conf").read_text()
     assert "server.bolt.listen_address=127.0.0.1:12345" in config
     assert "server.memory.heap.initial_size=1g" in config
+    assert "server.default_listen_address=127.0.0.1" in config
+    assert "dbms.security.auth_enabled=false" in config
     assert env["NEO4J_CONF"] == str(tmp_path / "conf")
+
+
+def test_neo4j_command_auth_enabled_parameter(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "java_environment", lambda: {"NEO4J_PASSWORD": "secret"})
+    (tmp_path / "store" / "databases" / "system").mkdir(parents=True)
+    native.neo4j_command(tmp_path, tmp_path, 12345, False, auth_enabled=False)
+    assert "dbms.security.auth_enabled=false" in (tmp_path / "conf" / "neo4j.conf").read_text()
+    native.neo4j_command(tmp_path, tmp_path, 12345, False, auth_enabled=True)
+    assert "dbms.security.auth_enabled=true" in (tmp_path / "conf" / "neo4j.conf").read_text()
+    native.neo4j_command(tmp_path, tmp_path, 12345, False)
+    assert "dbms.security.auth_enabled=true" in (tmp_path / "conf" / "neo4j.conf").read_text()
 
 
 def test_child_exit_before_ready(tmp_path):
@@ -178,14 +192,218 @@ def test_supervisor_cleans_up_after_partial_failure(monkeypatch, tmp_path, capsy
     assert not capsys.readouterr().out
 
 
+class _FakeQdrantResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self._payload
+
+
+def _qdrant_payloads(**overrides):
+    payloads = {
+        "http://127.0.0.1:1/readyz": b"readyz check passed",
+        "http://127.0.0.1:1/": {"title": "Qdrant - Vector Search Engine", "version": "1.20.3"},
+        "http://127.0.0.1:1/collections": {
+            "result": {"collections": [{"name": "content"}]}, "status": "ok", "time": 0.001,
+        },
+    }
+    payloads.update(overrides)
+    return payloads
+
+
+def _mock_qdrant(monkeypatch, payloads, statuses=None):
+    statuses = statuses or {}
+
+    def opener(url, **kwargs):
+        return _FakeQdrantResponse(payloads[url], status=statuses.get(url, 200))
+
+    opener_mock = MagicMock(side_effect=opener)
+    monkeypatch.setattr(native, "urlopen", opener_mock)
+    return opener_mock
+
+
 def test_ready_checks_qdrant_endpoints(monkeypatch):
-    opener = MagicMock()
-    monkeypatch.setattr(native, "urlopen", opener)
+    opener = _mock_qdrant(monkeypatch, _qdrant_payloads())
     native.ready("qdrant", "127.0.0.1:1")
     assert [call.args[0] for call in opener.call_args_list] == [
         "http://127.0.0.1:1/readyz",
+        "http://127.0.0.1:1/",
         "http://127.0.0.1:1/collections",
     ]
+
+
+def test_ready_accepts_top_level_collections_shape(monkeypatch):
+    _mock_qdrant(monkeypatch, _qdrant_payloads(**{
+        "http://127.0.0.1:1/collections": {"collections": [], "status": "ok"},
+    }))
+    native.ready("qdrant", "127.0.0.1:1")
+
+
+@pytest.mark.parametrize("payloads", [
+    _qdrant_payloads(**{"http://127.0.0.1:1/": b"ok"}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/": {"title": "Something else", "version": "1.0.0"}}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/": {"title": "Qdrant - Vector Search Engine"}}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/": {"title": "Qdrant", "version": ""}}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/collections": b"ok"}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/collections": {}}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/collections": {"result": {}, "status": "ok"}}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/collections": {"result": {"collections": "none"}, "status": "ok"}}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/collections": {"result": {"collections": [{"name": 42}]}, "status": "ok"}}),
+    _qdrant_payloads(**{"http://127.0.0.1:1/collections": {"result": {}, "status": {"error": "boom"}}}),
+])
+def test_ready_rejects_qdrant_impostor(monkeypatch, payloads):
+    _mock_qdrant(monkeypatch, payloads)
+    with pytest.raises(ValueError, match="Qdrant"):
+        native.ready("qdrant", "127.0.0.1:1")
+
+
+def test_ready_rejects_non_object_qdrant_json(monkeypatch):
+    _mock_qdrant(monkeypatch, _qdrant_payloads(**{"http://127.0.0.1:1/": ["Qdrant"]}))
+    with pytest.raises(ValueError, match="JSON object"):
+        native.ready("qdrant", "127.0.0.1:1")
+
+
+def test_ready_rejects_non_200_qdrant_root(monkeypatch):
+    _mock_qdrant(monkeypatch, _qdrant_payloads(), statuses={"http://127.0.0.1:1/": 503})
+    with pytest.raises(ValueError, match="HTTP 503"):
+        native.ready("qdrant", "127.0.0.1:1")
+
+
+def test_wait_ready_retries_impostor_then_succeeds(monkeypatch, tmp_path):
+    probe = MagicMock(side_effect=[ValueError("Qdrant root endpoint did not identify a Qdrant server"), None])
+    monkeypatch.setattr(native, "ready", probe)
+    process = MagicMock()
+    process.poll.return_value = None
+    native.wait_ready("qdrant", "127.0.0.1:1", process, tmp_path / "console.log", MagicMock(
+        is_set=MagicMock(return_value=False),
+    ))
+    assert probe.call_count == 2
+
+
+def test_wait_ready_fails_when_child_exits_against_impostor(monkeypatch, tmp_path):
+    probe = MagicMock(side_effect=ValueError("not Qdrant"))
+    monkeypatch.setattr(native, "ready", probe)
+    process = MagicMock()
+    process.poll.side_effect = [None, 1]
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        native.wait_ready("qdrant", "127.0.0.1:1", process, tmp_path / "console.log", MagicMock(
+            is_set=MagicMock(return_value=False),
+        ))
+    probe.assert_called_once()
+
+
+def test_start_database_launches_neo4j(monkeypatch, tmp_path):
+    (tmp_path / "databases" / "neo4j").mkdir(parents=True)
+    child = MagicMock()
+    monkeypatch.setattr(native, "install", lambda *args: tmp_path)
+    monkeypatch.setattr(native, "ports", lambda count: [7687])
+    monkeypatch.setattr(native, "neo4j_command", lambda *args: (["neo4j"], {}))
+    monkeypatch.setattr(native, "_port_available", lambda port: True)
+    monkeypatch.setattr(native.subprocess, "Popen", MagicMock(return_value=child))
+    monkeypatch.setattr(native, "wait_ready", MagicMock())
+    processes = []
+    assert native.start_database(tmp_path, "neo4j", processes, native.threading.Event()) == "bolt://127.0.0.1:7687"
+    assert processes == [child]
+
+
+def test_port_available_reflects_binding():
+    port, = native.ports(1)
+    assert native._port_available(port) is True
+    with socket.socket() as bound:
+        bound.bind(("127.0.0.1", port))
+        assert native._port_available(port) is False
+    assert native._port_available(port) is True
+
+
+def _mock_qdrant_launch(monkeypatch, tmp_path, *, port_pairs, popen, wait_ready, port_available):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(native, "install", lambda *args: directory)
+    pairs = iter(port_pairs)
+    monkeypatch.setattr(native, "ports", lambda count: next(pairs))
+    monkeypatch.setattr(native, "_port_available", port_available)
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    monkeypatch.setattr(native, "wait_ready", wait_ready)
+    return directory
+
+
+def test_start_database_retries_when_allocated_port_taken(monkeypatch, tmp_path):
+    child = MagicMock()
+    popen = MagicMock(return_value=child)
+    _mock_qdrant_launch(
+        monkeypatch, tmp_path, port_pairs=[[12345, 12346], [23456, 23457]], popen=popen,
+        wait_ready=MagicMock(), port_available=lambda port: port >= 20000,
+    )
+    processes = []
+    endpoint = native.start_database(tmp_path, "qdrant", processes, native.threading.Event())
+    assert endpoint == "127.0.0.1:23456"
+    assert processes == [child]
+    popen.assert_called_once()
+
+
+def test_start_database_retries_when_child_exits_on_bind(monkeypatch, tmp_path):
+    first = MagicMock()
+    first.poll.return_value = 1
+    second = MagicMock()
+    second.poll.return_value = None
+    _mock_qdrant_launch(
+        monkeypatch, tmp_path, port_pairs=[[12345, 12346], [23456, 23457]],
+        popen=MagicMock(side_effect=[first, second]),
+        wait_ready=MagicMock(side_effect=[RuntimeError("did not become ready"), None]),
+        port_available=lambda port: True,
+    )
+    processes = []
+    assert native.start_database(tmp_path, "qdrant", processes, native.threading.Event()) == "127.0.0.1:23456"
+    assert processes == [second]
+    assert processes[0] is second
+    assert first not in processes
+
+
+def test_start_database_does_not_retry_running_child(monkeypatch, tmp_path):
+    child = MagicMock()
+    child.poll.return_value = None
+    popen = MagicMock(return_value=child)
+    _mock_qdrant_launch(
+        monkeypatch, tmp_path, port_pairs=[[12345, 12346]], popen=popen,
+        wait_ready=MagicMock(side_effect=RuntimeError("did not become ready")),
+        port_available=lambda port: True,
+    )
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        native.start_database(tmp_path, "qdrant", [], native.threading.Event())
+    popen.assert_called_once()
+
+
+def test_start_database_does_not_retry_popen_failure(monkeypatch, tmp_path):
+    _mock_qdrant_launch(
+        monkeypatch, tmp_path, port_pairs=[[12345, 12346]],
+        popen=MagicMock(side_effect=OSError("missing binary")),
+        wait_ready=MagicMock(), port_available=lambda port: True,
+    )
+    with pytest.raises(OSError, match="missing binary"):
+        native.start_database(tmp_path, "qdrant", [], native.threading.Event())
+
+
+def test_start_database_gives_up_after_port_races(monkeypatch, tmp_path):
+    popen = MagicMock()
+    calls = []
+    (tmp_path / "databases" / "qdrant").mkdir(parents=True)
+    monkeypatch.setattr(native, "install", lambda *args: tmp_path / "databases" / "qdrant")
+    monkeypatch.setattr(native, "ports", lambda count: calls.append(count) or [12345, 12346])
+    monkeypatch.setattr(native, "_port_available", lambda port: False)
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    monkeypatch.setattr(native, "wait_ready", MagicMock())
+    with pytest.raises(RuntimeError, match="taken before launch"):
+        native.start_database(tmp_path, "qdrant", [], native.threading.Event())
+    assert calls == [2, 2, 2]
+    popen.assert_not_called()
 
 
 @pytest.mark.parametrize(("version", "accepted"), [
@@ -220,6 +438,436 @@ def test_windows_password_stays_out_of_command(monkeypatch, tmp_path):
     assert "NEO4J_PASSWORD" not in env
     assert "secret&value" not in str(runner.call_args.args)
     assert runner.call_args.kwargs["env"]["NEO4J_INIT_PASSWORD"] == "secret&value"
+
+
+def test_unix_password_uses_positional_argument(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "java_environment", lambda: {"NEO4J_PASSWORD": "s3cret"})
+    (tmp_path / "logs").mkdir()
+    runner = MagicMock()
+    runner.return_value.returncode = 0
+    monkeypatch.setattr(native.subprocess, "run", runner)
+    command, env = native.neo4j_command(tmp_path, tmp_path, 12345, False)
+    assert command == [str(tmp_path / "bin" / "neo4j"), "console"]
+    assert runner.call_count == 1
+    # Unix neo4j-admin only accepts the password positionally; it ignores
+    # NEO4J_INIT_PASSWORD and rejects no-argument/stdin prompts.
+    assert runner.call_args.args[0] == [
+        str(tmp_path / "bin" / "neo4j-admin"), "dbms", "set-initial-password", "s3cret",
+    ]
+    assert "NEO4J_INIT_PASSWORD" not in runner.call_args.kwargs["env"]
+    assert "NEO4J_PASSWORD" not in env
+    assert "NEO4J_INIT_PASSWORD" not in env
+
+
+def test_existing_store_does_not_rerun_initial_password(monkeypatch, tmp_path):
+    monkeypatch.setattr(native, "java_environment", lambda: {"NEO4J_PASSWORD": "s3cret"})
+    (tmp_path / "store" / "databases" / "system").mkdir(parents=True)
+    runner = MagicMock()
+    monkeypatch.setattr(native.subprocess, "run", runner)
+    native.neo4j_command(tmp_path, tmp_path, 12345, False)
+    runner.assert_not_called()
+
+
+def test_wait_ready_propagates_neo4j_auth_error(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    probe = MagicMock(side_effect=AuthError("credentials"))
+    monkeypatch.setattr(native, "ready", probe)
+    process = MagicMock()
+    process.poll.return_value = None
+    with pytest.raises(AuthError, match="credentials"):
+        native.wait_ready("neo4j", "bolt://127.0.0.1:7687", process, tmp_path / "console.log",
+                          MagicMock(is_set=MagicMock(return_value=False)))
+    probe.assert_called_once()
+
+
+def _mock_neo4j_launch(monkeypatch, tmp_path, *, popen, wait_ready, stop_process,
+                       neo4j_command=None, alter=None):
+    directory = tmp_path / "databases" / "neo4j"
+    (directory / "store" / "databases" / "system").mkdir(parents=True)
+    monkeypatch.setattr(native, "install", lambda *args: tmp_path)
+    monkeypatch.setattr(native, "ports", lambda count: [7687])
+    monkeypatch.setattr(
+        native, "neo4j_command", neo4j_command or (lambda *args, **kwargs: (["neo4j"], {})),
+    )
+    monkeypatch.setattr(native, "_port_available", lambda port: True)
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    monkeypatch.setattr(native, "wait_ready", wait_ready)
+    monkeypatch.setattr(native, "stop_process", stop_process)
+    if alter is not None:
+        monkeypatch.setattr(native, "_alter_neo4j_password", alter)
+
+
+def _recording_neo4j_command(calls):
+    def command(*args, **kwargs):
+        calls.append(kwargs.get("auth_enabled", "default"))
+        return ["neo4j"], {}
+
+    return command
+
+
+def test_start_database_rotates_neo4j_password_on_auth_failure(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled, final = MagicMock(), MagicMock(), MagicMock()
+    stop = MagicMock()
+    alter = MagicMock()
+    command_calls = []
+    ready = MagicMock(side_effect=[AuthError("credentials"), None, None])
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled, final]),
+        wait_ready=ready, stop_process=stop, neo4j_command=_recording_neo4j_command(command_calls),
+        alter=alter,
+    )
+    processes = []
+    assert native.start_database(tmp_path, "neo4j", processes, native.threading.Event()) == "bolt://127.0.0.1:7687"
+    assert processes == [final]
+    assert [call.args[0] for call in stop.call_args_list] == [first, disabled]
+    alter.assert_called_once_with("bolt://127.0.0.1:7687", "new-secret")
+    # Default launch, auth disabled for the ALTER, then auth re-enabled.
+    assert command_calls == ["default", False, True]
+    assert ready.call_args_list[1].kwargs == {"unauthenticated": True}
+    assert ready.call_args_list[2].kwargs == {}
+
+
+def test_start_database_rotates_neo4j_password_only_once(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled, final, retry = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    final.poll.return_value = 1
+    stop = MagicMock()
+    alter = MagicMock()
+    command_calls = []
+    # Rotation succeeds, but the final authenticated launch exits before
+    # readiness, so start_database retries _launch_database. The retry
+    # hits AuthError again, yet the shared state must prevent a second
+    # rotation.
+    ready = MagicMock(side_effect=[AuthError("credentials"), None, RuntimeError("did not become ready"),
+                                   AuthError("credentials")])
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled, final, retry]),
+        wait_ready=ready, stop_process=stop, neo4j_command=_recording_neo4j_command(command_calls),
+        alter=alter,
+    )
+    processes = []
+    with pytest.raises(AuthError, match="credentials"):
+        native.start_database(tmp_path, "neo4j", processes, native.threading.Event())
+    alter.assert_called_once_with("bolt://127.0.0.1:7687", "new-secret")
+    assert command_calls == ["default", False, True, "default"]
+    assert [call.args[0] for call in stop.call_args_list] == [first, disabled]
+    assert processes == [retry]
+
+
+def test_start_database_rotation_restores_auth_when_alter_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled = MagicMock(), MagicMock()
+    stop = MagicMock()
+    alter = MagicMock(side_effect=RuntimeError("alter failed"))
+    command_calls = []
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled]),
+        wait_ready=MagicMock(side_effect=[AuthError("credentials"), None]), stop_process=stop,
+        neo4j_command=_recording_neo4j_command(command_calls), alter=alter,
+    )
+    processes = []
+    with pytest.raises(RuntimeError, match="password rotation failed"):
+        native.start_database(tmp_path, "neo4j", processes, native.threading.Event())
+    assert processes == []
+    assert [call.args[0] for call in stop.call_args_list] == [first, disabled]
+    alter.assert_called_once()
+    assert command_calls == ["default", False, True]
+
+
+def test_start_database_rotation_restores_auth_when_unauthenticated_wait_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled = MagicMock(), MagicMock()
+    stop = MagicMock()
+    alter = MagicMock()
+    command_calls = []
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled]),
+        wait_ready=MagicMock(side_effect=[AuthError("credentials"), RuntimeError("did not become ready")]),
+        stop_process=stop, neo4j_command=_recording_neo4j_command(command_calls), alter=alter,
+    )
+    processes = []
+    with pytest.raises(RuntimeError, match="password rotation failed"):
+        native.start_database(tmp_path, "neo4j", processes, native.threading.Event())
+    assert processes == []
+    alter.assert_not_called()
+    assert command_calls == ["default", False, True]
+
+
+def test_start_database_rotation_reports_unrestored_auth_when_restore_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled = MagicMock(), MagicMock()
+    stop = MagicMock()
+    alter = MagicMock(side_effect=RuntimeError("alter failed"))
+
+    def command(*args, **kwargs):
+        if kwargs.get("auth_enabled") is True:
+            raise OSError("cannot write config")
+        return ["neo4j"], {}
+
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled]),
+        wait_ready=MagicMock(side_effect=[AuthError("credentials"), None]), stop_process=stop,
+        neo4j_command=command, alter=alter,
+    )
+    with pytest.raises(RuntimeError, match="restoring authentication configuration failed"):
+        native.start_database(tmp_path, "neo4j", [], native.threading.Event())
+
+
+def test_start_database_rotation_restores_auth_when_disabled_launch_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first = MagicMock()
+    stop = MagicMock()
+    command_calls = []
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, OSError("missing binary")]),
+        wait_ready=MagicMock(side_effect=AuthError("credentials")), stop_process=stop,
+        neo4j_command=_recording_neo4j_command(command_calls), alter=MagicMock(),
+    )
+    processes = []
+    with pytest.raises(RuntimeError, match="password rotation failed while starting without authentication"):
+        native.start_database(tmp_path, "neo4j", processes, native.threading.Event())
+    assert processes == []
+    assert command_calls == ["default", False, True]
+
+
+def test_start_database_rotation_stop_timeout_prunes_and_surfaces(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first = MagicMock(pid=4242)
+    stop = MagicMock(side_effect=native.subprocess.TimeoutExpired("neo4j", 20))
+    command_calls = []
+    alter = MagicMock()
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(return_value=first),
+        wait_ready=MagicMock(side_effect=AuthError("credentials")), stop_process=stop,
+        neo4j_command=_recording_neo4j_command(command_calls), alter=alter,
+    )
+    processes = []
+    with pytest.raises(RuntimeError, match="did not stop"):
+        native.start_database(tmp_path, "neo4j", processes, native.threading.Event())
+    assert processes == []
+    assert command_calls == ["default"]
+    alter.assert_not_called()
+
+
+def test_start_database_rotation_stop_timeout_after_alter_restores_auth(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled, final = MagicMock(pid=11), MagicMock(pid=22), MagicMock()
+    stop = MagicMock(side_effect=[None, native.subprocess.TimeoutExpired("neo4j", 20)])
+    alter = MagicMock()
+    command_calls = []
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled, final]),
+        wait_ready=MagicMock(side_effect=[AuthError("credentials"), None]), stop_process=stop,
+        neo4j_command=_recording_neo4j_command(command_calls), alter=alter,
+    )
+    processes = []
+    with pytest.raises(RuntimeError, match="did not stop"):
+        native.start_database(tmp_path, "neo4j", processes, native.threading.Event())
+    assert processes == []
+    alter.assert_called_once()
+    assert command_calls == ["default", False, True]
+
+
+def test_alter_neo4j_password_uses_bound_parameter(monkeypatch):
+    from neo4j import GraphDatabase
+
+    driver = MagicMock()
+    factory = MagicMock(return_value=driver)
+    monkeypatch.setattr(GraphDatabase, "driver", factory)
+    native._alter_neo4j_password("bolt://127.0.0.1:7687", "new-secret")
+    assert factory.call_args.kwargs["auth"] is None
+    driver.__enter__.return_value.execute_query.assert_called_once_with(
+        "ALTER USER neo4j SET PASSWORD $password", {"password": "new-secret"}, database_="neo4j",
+    )
+
+
+def test_launch_database_without_shared_state(monkeypatch, tmp_path):
+    child = MagicMock()
+    (tmp_path / "databases" / "neo4j").mkdir(parents=True)
+    monkeypatch.setattr(native, "install", lambda *args: tmp_path)
+    monkeypatch.setattr(native, "ports", lambda count: [7687])
+    monkeypatch.setattr(native, "neo4j_command", lambda *args, **kwargs: (["neo4j"], {}))
+    monkeypatch.setattr(native, "_port_available", lambda port: True)
+    monkeypatch.setattr(native.subprocess, "Popen", MagicMock(return_value=child))
+    monkeypatch.setattr(native, "wait_ready", MagicMock())
+    processes = []
+    assert native._launch_database(tmp_path, "neo4j", processes, native.threading.Event()) == "bolt://127.0.0.1:7687"
+    assert processes == [child]
+
+
+def test_stop_rotation_process_prunes_and_reports_timeout(monkeypatch):
+    process = MagicMock(pid=99)
+    stop = MagicMock(side_effect=native.subprocess.TimeoutExpired("neo4j", 20))
+    monkeypatch.setattr(native, "stop_process", stop)
+    with pytest.raises(RuntimeError, match="did not stop"):
+        native._stop_rotation_process(process, [process])
+    with pytest.raises(RuntimeError, match="did not stop"):
+        native._stop_rotation_process(process, [])
+    monkeypatch.setattr(native, "stop_process", MagicMock())
+    native._stop_rotation_process(process, [])
+
+
+def test_start_database_rotation_fails_when_disabling_auth_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first = MagicMock()
+    stop = MagicMock()
+
+    def command(*args, **kwargs):
+        if kwargs.get("auth_enabled") is False:
+            raise OSError("cannot write config")
+        return ["neo4j"], {}
+
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(return_value=first),
+        wait_ready=MagicMock(side_effect=AuthError("credentials")), stop_process=stop,
+        neo4j_command=command, alter=MagicMock(),
+    )
+    with pytest.raises(RuntimeError, match="while disabling authentication"):
+        native.start_database(tmp_path, "neo4j", [], native.threading.Event())
+    stop.assert_called_once_with(first)
+
+
+def test_start_database_rotation_fails_when_reenabling_auth_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled = MagicMock(), MagicMock()
+    stop = MagicMock()
+    alter = MagicMock()
+
+    def command(*args, **kwargs):
+        if kwargs.get("auth_enabled") is True:
+            raise OSError("cannot write config")
+        return ["neo4j"], {}
+
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled]),
+        wait_ready=MagicMock(side_effect=[AuthError("credentials"), None]), stop_process=stop,
+        neo4j_command=command, alter=alter,
+    )
+    with pytest.raises(RuntimeError, match="while re-enabling authentication"):
+        native.start_database(tmp_path, "neo4j", [], native.threading.Event())
+    alter.assert_called_once()
+
+
+def test_start_database_rotation_reports_unrestored_auth_when_disabled_launch_restore_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first = MagicMock()
+
+    def command(*args, **kwargs):
+        if kwargs.get("auth_enabled") is True:
+            raise OSError("cannot write config")
+        return ["neo4j"], {}
+
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, OSError("missing binary")]),
+        wait_ready=MagicMock(side_effect=AuthError("credentials")), stop_process=MagicMock(),
+        neo4j_command=command, alter=MagicMock(),
+    )
+    with pytest.raises(RuntimeError, match="restoring authentication configuration failed"):
+        native.start_database(tmp_path, "neo4j", [], native.threading.Event())
+
+
+def test_start_database_rotation_reports_unrestored_auth_when_post_alter_stop_restore_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled = MagicMock(pid=11), MagicMock(pid=22)
+    stop = MagicMock(side_effect=[None, native.subprocess.TimeoutExpired("neo4j", 20)])
+
+    def command(*args, **kwargs):
+        if kwargs.get("auth_enabled") is True:
+            raise OSError("cannot write config")
+        return ["neo4j"], {}
+
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled]),
+        wait_ready=MagicMock(side_effect=[AuthError("credentials"), None]), stop_process=stop,
+        neo4j_command=command, alter=MagicMock(),
+    )
+    with pytest.raises(RuntimeError, match="restoring authentication configuration failed"):
+        native.start_database(tmp_path, "neo4j", [], native.threading.Event())
+
+
+def test_start_database_rotation_ignores_stop_failure_when_alter_fails(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    first, disabled = MagicMock(), MagicMock()
+    stop = MagicMock(side_effect=[None, OSError("stop failed")])
+    command_calls = []
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(side_effect=[first, disabled]),
+        wait_ready=MagicMock(side_effect=[AuthError("credentials"), None]), stop_process=stop,
+        neo4j_command=_recording_neo4j_command(command_calls),
+        alter=MagicMock(side_effect=RuntimeError("alter failed")),
+    )
+    processes = []
+    with pytest.raises(RuntimeError, match="password rotation failed"):
+        native.start_database(tmp_path, "neo4j", processes, native.threading.Event())
+    assert processes == []
+    assert command_calls == ["default", False, True]
+
+
+def test_start_database_does_not_rotate_on_non_auth_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv("NEO4J_PASSWORD", "unchanged")
+    child = MagicMock()
+    child.poll.return_value = None
+    stop = MagicMock()
+    alter = MagicMock()
+    command_calls = []
+    _mock_neo4j_launch(
+        monkeypatch, tmp_path, popen=MagicMock(return_value=child),
+        wait_ready=MagicMock(side_effect=RuntimeError("did not become ready")), stop_process=stop,
+        neo4j_command=_recording_neo4j_command(command_calls), alter=alter,
+    )
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        native.start_database(tmp_path, "neo4j", [], native.threading.Event())
+    stop.assert_not_called()
+    alter.assert_not_called()
+    assert command_calls == ["default"]
+
+
+def test_start_database_does_not_rotate_without_existing_store(monkeypatch, tmp_path):
+    from neo4j.exceptions import AuthError
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "new-secret")
+    directory = tmp_path / "databases" / "neo4j"
+    directory.mkdir(parents=True)
+    child = MagicMock()
+    stop = MagicMock()
+    monkeypatch.setattr(native, "install", lambda *args: tmp_path)
+    monkeypatch.setattr(native, "ports", lambda count: [7687])
+    monkeypatch.setattr(native, "neo4j_command", lambda *args, **kwargs: (["neo4j"], {}))
+    monkeypatch.setattr(native, "_port_available", lambda port: True)
+    monkeypatch.setattr(native.subprocess, "Popen", MagicMock(return_value=child))
+    monkeypatch.setattr(native, "wait_ready", MagicMock(side_effect=AuthError("credentials")))
+    monkeypatch.setattr(native, "stop_process", stop)
+    with pytest.raises(AuthError, match="credentials"):
+        native.start_database(tmp_path, "neo4j", [], native.threading.Event())
+    stop.assert_not_called()
 
 
 def test_stop_process_escalates_after_timeout(monkeypatch):
@@ -359,7 +1007,9 @@ def test_recovery_verifies_stale_guardian(monkeypatch, tmp_path, identity, previ
 
     launch = MagicMock(side_effect=spawn)
     monkeypatch.setattr(native.subprocess, "Popen", launch)
-    if previous_boot:
+    # A dead guardian is stale on any boot; a live but unverifiable one
+    # may only be cleared when its record predates the current boot.
+    if previous_boot or identity == "missing":
         assert native.recover_database(tmp_path, "qdrant", native.threading.Event()) == (
             replacement, "127.0.0.1:6333", True,
         )
@@ -371,6 +1021,82 @@ def test_recovery_verifies_stale_guardian(monkeypatch, tmp_path, identity, previ
         rpc.assert_not_called()
         install.assert_not_called()
         launch.assert_not_called()
+
+
+@pytest.mark.parametrize("created", [150, 9999999999])
+def test_recover_guardian_record_dead_guardian_same_boot(monkeypatch, tmp_path, created):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    path.write_text(json.dumps({"version": 1, "directory": str(directory), "pid": 42, "created": created}))
+    monkeypatch.setattr(native.psutil, "Process", MagicMock(side_effect=native.psutil.NoSuchProcess(42)))
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 100)
+    command = ["/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant"]
+    assert native.recover_guardian_record(path, command) is None
+    assert not path.exists()
+
+
+def test_recover_guardian_record_dead_guardian_during_identity_check(monkeypatch, tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    path.write_text(json.dumps({"version": 1, "directory": str(directory), "pid": 42, "created": 150}))
+    process = MagicMock()
+    process.create_time.side_effect = native.psutil.NoSuchProcess(42)
+    monkeypatch.setattr(native.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 100)
+    command = ["/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant"]
+    assert native.recover_guardian_record(path, command) is None
+    assert not path.exists()
+
+
+def test_recovery_dead_guardian_same_boot_starts_fresh_guardian(monkeypatch, tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    original = {"version": 1, "directory": str(directory), "pid": 42, "created": 150}
+    replacement = {**original, "pid": 44, "created": 789}
+    path.write_text(json.dumps(original))
+    monkeypatch.setattr(native.psutil, "Process", MagicMock(side_effect=native.psutil.NoSuchProcess(42)))
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 100)
+    monkeypatch.setattr(native, "install", MagicMock())
+    rpc = MagicMock(return_value={"endpoint": "127.0.0.1:6333"})
+    monkeypatch.setattr(native, "guardian_request", rpc)
+
+    def spawn(command, **kwargs):
+        assert not path.exists()
+        path.write_text(json.dumps(replacement))
+        return MagicMock(pid=44, poll=MagicMock(return_value=None))
+
+    monkeypatch.setattr(native.subprocess, "Popen", MagicMock(side_effect=spawn))
+    assert native.recover_database(tmp_path, "qdrant", native.threading.Event()) == (
+        replacement, "127.0.0.1:6333", True,
+    )
+    rpc.assert_called_once_with(replacement, "status")
+
+
+def test_recovery_refuses_live_guardian_same_boot(monkeypatch, tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    original = {"version": 1, "directory": str(directory), "pid": 42, "created": 150}
+    path.write_text(json.dumps(original))
+    process = MagicMock()
+    process.create_time.return_value = 150
+    process.cmdline.return_value = [
+        "/old/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "neo4j",
+    ]
+    monkeypatch.setattr(native.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 100)
+    install = MagicMock()
+    launch = MagicMock()
+    monkeypatch.setattr(native, "install", install)
+    monkeypatch.setattr(native.subprocess, "Popen", launch)
+    with pytest.raises(RuntimeError, match="Cannot verify qdrant guardian"):
+        native.recover_database(tmp_path, "qdrant", native.threading.Event())
+    assert json.loads(path.read_text()) == original
+    install.assert_not_called()
+    launch.assert_not_called()
 
 
 @pytest.mark.parametrize("race", ["locked", "changed", "removed"])
@@ -494,6 +1220,48 @@ def test_guardian_requests_and_cleanup(monkeypatch, tmp_path, outcome):
     assert not (directory / "runtime.json").exists()
 
 
+def test_guardian_uses_live_child_after_start_database_retry(monkeypatch, tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    dead = MagicMock(pid=111)
+    dead.poll.return_value = 1
+    live = MagicMock(pid=99)
+    live.poll.side_effect = [None, 0, 0]
+    attempts = iter([dead, live])
+
+    def launch(root, database, processes, stopping, *, state=None):
+        process = next(attempts)
+        processes.append(process)
+        if process is dead:
+            raise RuntimeError("did not become ready")
+        return "127.0.0.1:6333"
+
+    monkeypatch.setattr(native, "_launch_database", launch)
+    listener = MagicMock()
+    server = MagicMock()
+    server.__enter__.return_value = listener
+    listener.getsockname.return_value = ("127.0.0.1", 12345)
+    listener.accept.side_effect = [TimeoutError]
+    monkeypatch.setattr(native.socket, "socket", lambda: server)
+    monkeypatch.setattr(native.secrets, "token_hex", lambda size: "challenge")
+    records = []
+    original_write = native.write_guardian_record
+
+    def capturing(path, record):
+        records.append(dict(record))
+        return original_write(path, record)
+
+    monkeypatch.setattr(native, "write_guardian_record", capturing)
+    stop = MagicMock()
+    monkeypatch.setattr(native, "stop_process", stop)
+    native.guardian(tmp_path, "qdrant")
+    assert records[-1]["child_pid"] == 99
+    assert records[-1]["endpoint"] == "127.0.0.1:6333"
+    listener.accept.assert_called_once()
+    stop.assert_not_called()
+    assert not (directory / "runtime.json").exists()
+
+
 def test_guardian_keeps_unresolved_record(tmp_path):
     directory = tmp_path / "databases" / "qdrant"
     directory.mkdir(parents=True)
@@ -538,6 +1306,17 @@ def test_neo4j_readiness_credentials(monkeypatch, password):
     native.ready("neo4j", "bolt://127.0.0.1:7687")
     assert factory.call_args.kwargs["auth"] == (("operator", password) if password else None)
     driver.__enter__.return_value.execute_query.assert_called_once_with("RETURN 1", database_="neo4j")
+
+
+def test_neo4j_readiness_without_auth(monkeypatch):
+    from neo4j import GraphDatabase
+
+    monkeypatch.setenv("NEO4J_PASSWORD", "configured")
+    driver = MagicMock()
+    factory = MagicMock(return_value=driver)
+    monkeypatch.setattr(GraphDatabase, "driver", factory)
+    native.ready("neo4j", "bolt://127.0.0.1:7687", unauthenticated=True)
+    assert factory.call_args.kwargs["auth"] is None
 
 
 @pytest.mark.parametrize("timed_out", [False, True])

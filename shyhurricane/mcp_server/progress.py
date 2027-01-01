@@ -42,8 +42,12 @@ class ProgressReporter:
     async def report(self, ctx: Context | ServerSession, message: str) -> None:
         async with self.lock:
             self.count += 1
-            await ctx.report_progress(self.count, message=message)
-            self.last_progress = time.monotonic()
+            try:
+                await ctx.report_progress(self.count, message=message)
+            except Exception:
+                logger.warning("Failed to send progress", exc_info=True)
+            else:
+                self.last_progress = time.monotonic()
 
     async def heartbeat(self, ctx: Context | ServerSession, message: str) -> None:
         while True:

@@ -137,6 +137,14 @@ def test_query_to_netloc_rejects_hosts_with_spaces_or_extra_colons():
     assert utils.query_to_netloc("bad_domain:80") == ("bad_domain", 80)
 
 
+def test_port_zero_rejected_by_urlparse_ext_but_host_scoped_by_query_to_netloc():
+    with pytest.raises(ValueError):
+        utils.urlparse_ext("http://example.com:0/")
+    # Host-scoped, not a (None, None) wildcard, matching negative/>65535 ports.
+    assert utils.query_to_netloc("example.com:0") == ("example.com", None)
+    assert utils.query_to_netloc("[::1]:0") == ("::1", None)
+
+
 def test_format_detectors_require_object_containers():
     assert utils.is_katana_jsonl('{"request": "endpoint", "response": {}, "timestamp": "t"}') is False
     assert utils.is_har_json('{"log": "entries"}') is False

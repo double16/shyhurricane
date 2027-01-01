@@ -80,10 +80,19 @@ def configure_shutdown_logging() -> None:
     logger.propagate = False
 
 
-def _str_to_bool(bool_as_str: str) -> bool:
-    if bool_as_str in ["False", "false", "0", "no", ""]:
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"", "false", "0", "no", "off", "disabled"})
+
+
+def _str_to_bool(bool_as_str: str | None) -> bool:
+    if bool_as_str is None:
         return False
-    return True
+    normalized = bool_as_str.strip().lower()
+    if normalized in _FALSE_VALUES:
+        return False
+    # Fail closed: only explicit true-like values enable the option, so
+    # values such as "off " or typos disable rather than enable open world.
+    return normalized in _TRUE_VALUES
 
 
 TRANSPORTS = ("streamable-http", "sse", "streamable-http-modern")
@@ -93,6 +102,10 @@ def build_mcp_app(transport: str, host: str):
     """Build the selected HTTP preset while retaining custom application routes."""
     if transport not in TRANSPORTS:
         raise ValueError(f"Unknown transport: {transport}")
+    # Intentional (shyhurricane-hi9): shyhurricane is a local security-assessment
+    # tool, never a public production service. MCP clients connect from the same
+    # machine, so DNS-rebinding protection is disabled to keep browser-based and
+    # local clients working. Do not enable it without re-examining client support.
     options = {
         "host": host,
         "transport_security": TransportSecuritySettings(enable_dns_rebinding_protection=False),
@@ -203,6 +216,8 @@ async def serve(args, is_tty, logger):
 
         mcp_app = build_mcp_app(args.transport, args.host)
 
+        # Intentional (shyhurricane-hi9): wildcard CORS for the same reason as
+        # above - this is a local assessment tool, not a public service.
         mcp_app = CORSMiddleware(
             mcp_app,
             allow_origins=["*"],

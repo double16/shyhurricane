@@ -1,10 +1,12 @@
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from haystack import Document
+from mcp.server.mcpserver.exceptions import ToolError
 from haystack_integrations.document_stores.qdrant.converters import convert_id
 from qdrant_client.http import models as qm
 
@@ -139,6 +141,57 @@ async def test_find_web_resources_by_netloc_rejects_invalid_queries(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("query,expected", [
+    ("EXAMPLE.COM:80", "example.com:80"),
+    ("example.com:080", "example.com:80"),
+    ("example.com:80", "example.com:80"),
+    ("127.0.0.1:8080", "127.0.0.1:8080"),
+])
+async def test_find_web_resources_by_netloc_normalizes_query(monkeypatch, query, expected):
+    doc = make_doc("netloc", "https://example.com/", netloc=expected)
+    store = AsyncStore([[doc]])
+    patch_server_context(monkeypatch, ServerContext(store))
+
+    result = await resources._find_web_resources_by_netloc(None, query, limit=10)
+
+    assert [item.url for item in result] == ["https://example.com/"]
+    assert store.filters[0].must[1].key == "meta.netloc"
+    assert isinstance(store.filters[0].must[1].match, qm.MatchValue)
+    assert store.filters[0].must[1].match.value == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,canonical,legacy", [
+    ("::1:8080", "[::1]:8080", "::1:8080"),
+    ("[::1]:8080", "[::1]:8080", "::1:8080"),
+    ("http://[::1]:8080/", "[::1]:8080", "::1:8080"),
+    ("2001:db8::1:8443", "[2001:db8::1]:8443", "2001:db8::1:8443"),
+    ("[2001:db8::1]:8443", "[2001:db8::1]:8443", "2001:db8::1:8443"),
+])
+async def test_find_web_resources_by_netloc_ipv6_matches_bracketed_and_legacy(monkeypatch, query, canonical, legacy):
+    doc = make_doc("netloc", "http://[::1]:8080/", netloc=canonical)
+    store = AsyncStore([[doc]])
+    patch_server_context(monkeypatch, ServerContext(store))
+
+    result = await resources._find_web_resources_by_netloc(None, query, limit=10)
+
+    assert [item.url for item in result] == ["http://[::1]:8080/"]
+    assert store.filters[0].must[1].key == "meta.netloc"
+    assert isinstance(store.filters[0].must[1].match, qm.MatchAny)
+    assert store.filters[0].must[1].match.any == [canonical, legacy]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["example.com", "not a host", "example.com:notaport", ""])
+async def test_find_web_resources_by_netloc_rejects_non_netloc_queries(monkeypatch, query):
+    store = AsyncStore([])
+    patch_server_context(monkeypatch, ServerContext(store))
+
+    assert await resources._find_web_resources_by_netloc(None, query, limit=10) is None
+    assert store.filters == []
+
+
+@pytest.mark.asyncio
 async def test_find_web_resources_exact_queries_return_none_when_store_is_empty(monkeypatch):
     store = AsyncStore([[], [], [], []])
     patch_server_context(monkeypatch, ServerContext(store))
@@ -215,6 +268,54 @@ async def test_recommended_urls_require_one_domain_and_choose_scheme_from_port(m
     assert await resources._find_recommended_urls(None) == [
         "https://www.example.com:443", "http://api.example.com:8080"
     ]
+
+
+@pytest.mark.parametrize("netloc,expected", [
+    ("example.com", "http://example.com"),
+    ("example.com:443", "https://example.com:443"),
+    ("example.com:8443", "https://example.com:8443"),
+    ("example.com:8080", "http://example.com:8080"),
+])
+@pytest.mark.asyncio
+async def test_recommended_urls_portless_and_scheme_from_port(monkeypatch, netloc, expected):
+    class NetlocResult:
+        def __init__(self, locations):
+            self.network_locations = locations
+
+    async def one_netloc(ctx, query):
+        return NetlocResult([netloc])
+
+    monkeypatch.setattr(resources, "find_netloc", one_netloc)
+    assert await resources._find_recommended_urls(None) == [expected]
+
+
+@pytest.mark.asyncio
+async def test_recommended_urls_host_only_fallback_and_mixed_netlocs(monkeypatch):
+    class NetlocResult:
+        def __init__(self, locations):
+            self.network_locations = locations
+
+    # Bare host as returned by the host-only fallback for records without netloc.
+    async def host_only(ctx, query):
+        return NetlocResult(["example.com"])
+
+    monkeypatch.setattr(resources, "find_netloc", host_only)
+    assert await resources._find_recommended_urls(None) == ["http://example.com"]
+
+    async def mixed_ports(ctx, query):
+        return NetlocResult(["example.com", "www.example.com:443", "api.example.com:8080"])
+
+    monkeypatch.setattr(resources, "find_netloc", mixed_ports)
+    assert await resources._find_recommended_urls(None) == [
+        "http://example.com", "https://www.example.com:443", "http://api.example.com:8080"
+    ]
+
+    # A bare host still requires a single domain.
+    async def mixed_domains(ctx, query):
+        return NetlocResult(["example.com", "other.test:443"])
+
+    monkeypatch.setattr(resources, "find_netloc", mixed_domains)
+    assert await resources._find_recommended_urls(None) is None
 
 
 def test_find_web_resources_result_and_spider_instructions():
@@ -503,6 +604,78 @@ async def test_spider_website_queues_work_requeues_other_context_and_collects_re
     assert result.scan_complete is True
     assert ctx.messages == ["Found: https://example.com/found"]
     assert ctx.progress == [(1, None, "Found: https://example.com/found")]
+
+
+def _patch_spider(monkeypatch, server, recent):
+    patch_server_context(monkeypatch, server)
+    monkeypatch.setattr(resources, "log_tool_history", noop)
+    monkeypatch.setattr(resources, "get_additional_http_headers", lambda ctx, headers=None: headers or {})
+    monkeypatch.setattr(resources, "get_rate_limit_requests_per_second", lambda url, override=None: None)
+    monkeypatch.setattr(resources, "get_additional_hosts", lambda ctx, additional=None: additional or {})
+    monkeypatch.setattr(resources, "is_spider_time_recent", AsyncMock(return_value=recent))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd",
+    "file://example.com/secret",
+    "ftp://example.com/file",
+    "javascript:alert(1)",
+    "data:text/html,hello",
+    "not a url",
+    "://example.com/",
+    "//example.com/",
+    "http://",
+    "http://example.com:99999/",
+    "http://example.com:abc/",
+    "example.com:99999",
+    "example.com:abc",
+    "",
+    "   ",
+])
+async def test_spider_website_rejects_non_http_and_malformed_urls_without_queueing(monkeypatch, url):
+    server = SpiderServerContext()
+    _patch_spider(monkeypatch, server, recent=None)
+    monkeypatch.setattr(
+        resources, "is_spider_time_recent", AsyncMock(side_effect=AssertionError("must not run")))
+
+    with pytest.raises(ToolError, match="valid HTTP or HTTPS URL"):
+        await resources.spider_website(ToolCtx(), url, timeout_seconds=30)
+
+    assert server.task_queue.put_items == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "https://example.com/",
+    "http://example.com:8080/path?q=1",
+    "https://[2001:db8::1]:8443/x",
+    "http://user@example.com/path",
+])
+async def test_spider_website_queues_valid_http_urls_unchanged(monkeypatch, url):
+    server = SpiderServerContext()
+    _patch_spider(monkeypatch, server, recent=False)
+
+    result = await resources.spider_website(ToolCtx(), url, timeout_seconds=30)
+
+    assert server.task_queue.put_items[0].uri == url
+    assert result.url == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url,expected", [
+    ("example.com", "http://example.com"),
+    ("example.com:8080/path", "http://example.com:8080/path"),
+    ("[2001:db8::1]:8443", "http://[2001:db8::1]:8443"),
+])
+async def test_spider_website_normalizes_bare_hosts_to_http(monkeypatch, url, expected):
+    server = SpiderServerContext()
+    _patch_spider(monkeypatch, server, recent=False)
+
+    result = await resources.spider_website(ToolCtx(), url, timeout_seconds=30)
+
+    assert server.task_queue.put_items[0].uri == expected
+    assert result.url == expected
 
 
 class Pipeline:
@@ -966,7 +1139,11 @@ async def test_search_threaded_progress_after_nested_scan(monkeypatch, caplog, n
         (3, None, "Searching for example.com"),
     ]
     if notification_fails:
-        assert "Error reporting progress: notification failed" in caplog.text
+        # ProgressReporter.report() now swallows send failures itself and
+        # logs "Failed to send progress" (cyp); the threaded callback's
+        # fallback log is no longer reached.
+        assert "Failed to send progress" in caplog.text
+        assert "notification failed" in caplog.text
         assert len(ctx.progress) == 3
     else:
         assert ctx.progress[3] == (4, None, "Querying content")
@@ -1024,6 +1201,116 @@ async def test_target_detection_async_pipeline_allows_idle_progress(monkeypatch)
     assert updates[0] == "Determining target(s)"
     assert search.targets == ["example.com"]
     assert search.doc_types == ["javascript"]
+
+
+class FailingPipeline:
+    def __init__(self, error):
+        self.error = error
+        self.calls = []
+
+    async def run_async(self, data=None, include_outputs_from=None):
+        self.calls.append((data, include_outputs_from))
+        raise self.error
+
+
+def _search_with_pipeline(pipeline):
+    return resources.SearchPreparation(
+        "query", 10, None, SimpleNamespace(website_context_pipeline=pipeline),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    RuntimeError("ollama down"),
+    TimeoutError("pipeline timed out"),
+    ValueError("generator failed"),
+])
+async def test_determine_targets_falls_back_to_explicit_targets_when_pipeline_fails(
+        monkeypatch, caplog, error):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    pipeline = FailingPipeline(error)
+    search = _search_with_pipeline(pipeline)
+
+    with caplog.at_level(logging.WARNING, logger=resources.logger.name):
+        await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == ["https://example.com"]
+    assert search.doc_types == []
+    assert search.response_codes == []
+    assert len(pipeline.calls) == 1
+    assert "Website context pipeline failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_pipeline_failure_without_explicit_target_leaves_targets_empty(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    search = _search_with_pipeline(FailingPipeline(RuntimeError("ollama down")))
+
+    await resources._determine_targets(None, search, "unsafe eval calls")
+
+    assert search.targets == []
+    assert search.doc_types == []
+    assert search.response_codes == []
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_malformed_pipeline_result_falls_back(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    search = _search_with_pipeline(Pipeline({"llm": {"replies": []}}))
+
+    await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == ["https://example.com"]
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_uses_pipeline_reply_when_available(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    pipeline = Pipeline({"llm": {"replies": [
+        '{"target": ["https://example.com"], "content": ["javascript"], "response_codes": [403]}',
+    ]}})
+    search = _search_with_pipeline(pipeline)
+
+    await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == ["https://example.com"]
+    assert search.doc_types == ["javascript"]
+    assert search.response_codes == [403]
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_invalid_json_reply_leaves_targets_unchanged(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    search = _search_with_pipeline(Pipeline({"llm": {"replies": ["not json"]}}))
+
+    await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == []
+    assert search.doc_types == []
+    assert search.response_codes == []
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_cancellation_propagates(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    search = _search_with_pipeline(FailingPipeline(asyncio.CancelledError()))
+
+    with pytest.raises(asyncio.CancelledError):
+        await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == []
+
+
+@pytest.mark.asyncio
+async def test_low_power_predicate_search_does_not_call_failing_pipeline(predicate_context):
+    server_ctx, _ = predicate_context
+    server_ctx.low_power = True
+    server_ctx.website_context_pipeline = FailingPipeline(RuntimeError("ollama down"))
+
+    result = await resources.find_web_resources(ToolCtx(), "site:example.com unsafe calls")
+
+    assert result.instructions == resources.find_web_resources_instructions_low_power
+    assert server_ctx.website_context_pipeline.calls == []
 
 
 @pytest.mark.asyncio

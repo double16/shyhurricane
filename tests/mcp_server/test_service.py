@@ -24,10 +24,43 @@ async def test_registered_tools_publish_first_line_summaries(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "value,expected", [("False", False), ("false", False), ("0", False), ("no", False), ("", False), ("true", True)]
+    "value",
+    [
+        "True", "true", "TRUE", " true ", "1", " 1 ", "yes", "Yes", "YES", " yes ", "on", "On", "ON", " on ",
+    ],
 )
-def test_bool_configuration(value, expected):
-    assert service._str_to_bool(value) is expected
+def test_bool_configuration_true_values(value):
+    assert service._str_to_bool(value) is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "False", "false", "FALSE", " false ", "0", " 0 ", "no", "No", "NO", "no ",
+        "off", "OFF", " off ", "disabled", "Disabled", "DISABLED", " disabled ", "", "   ",
+    ],
+)
+def test_bool_configuration_false_values(value):
+    assert service._str_to_bool(value) is False
+
+
+@pytest.mark.parametrize(
+    "value", ["tru", "ture", "fals", "2", "-1", "enabled", "enable", "y", "n", "t", "f", "random", "truee", "noo"]
+)
+def test_bool_configuration_unrecognized_values_fail_closed(value):
+    assert service._str_to_bool(value) is False
+
+
+def test_bool_configuration_none_fails_closed():
+    assert service._str_to_bool(None) is False
+
+
+@pytest.mark.asyncio
+async def test_open_world_off_environment_disables_open_world(service_runtime, monkeypatch):
+    monkeypatch.setenv("OPEN_WORLD", "off")
+    await service.main()
+    assert service.set_server_config.call_args.args[0].open_world is False
+    assert service.mcp_instance.open_world is False
 
 
 @pytest.mark.parametrize("transport", service.TRANSPORTS)

@@ -2,6 +2,8 @@ import asyncio
 import logging
 import os.path
 import queue
+import re
+import shlex
 import time
 from multiprocessing import Queue
 from typing import Annotated, Dict, List, Optional, Union
@@ -24,6 +26,8 @@ from shyhurricane.mcp_server import (
 from shyhurricane.mcp_server.progress import progress_scope, report_progress
 from shyhurricane.mcp_server.session_state import ensure_work_path
 from shyhurricane.mcp_server.tools.find_wordlists import find_wordlists_all as find_wordlists
+from shyhurricane.mcp_server.tools.http_url import require_http_url
+from shyhurricane.mcp_server.tools.open_world import require_open_world
 from shyhurricane.rate_limit import RateLimitRequestsPerSecondField, get_rate_limit_requests_per_second
 from shyhurricane.result_pages import Pagination, paged_results
 from shyhurricane.task_queue import DirBustingQueueItem, DirBustingResultItem
@@ -166,11 +170,11 @@ async def directory_buster(
                            timeout_seconds=timeout_seconds,
                            rate_limit_requests_per_second=rate_limit_requests_per_second)
     server_ctx = await get_server_context()
-    assert server_ctx.open_world
+    require_open_world(server_ctx)
+
+    url = require_http_url(url)
 
     context_id = ctx.request_context.lifespan_context.app_context_id
-
-    url = url.strip()
     depth = min(5, max(1, depth))
 
     if wordlist:
@@ -238,11 +242,22 @@ async def directory_buster(
     )
 
 
+# Wordlist paths are file paths, not shell syntax. Only allow characters
+# that cannot alter shell parsing (no quotes, whitespace, metacharacters,
+# or control characters) so an untrusted value can never break out of the
+# `test -s` command built in validate_wordlist. shlex.quote is applied as
+# defence in depth when the command is built.
+_WORDLIST_PATH_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+
+
 async def validate_wordlist(ctx: Context, wordlist: str) -> Union[str, None]:
+    if not _WORDLIST_PATH_RE.match(wordlist):
+        logger.warning("Rejected unsafe wordlist path: %r", wordlist)
+        return None
     wordlist_filename = os.path.split(wordlist)[-1]
     try:
         if wordlist.startswith("/tmp/") or wordlist.startswith("/var/tmp/") or not wordlist.startswith("/"):
-            test_for_file = await _run_unix_command(ctx, "test -s '" + wordlist + "'", additional_hosts=None)
+            test_for_file = await _run_unix_command(ctx, f"test -s {shlex.quote(wordlist)}", additional_hosts=None)
             if test_for_file.return_code == 0:
                 return wordlist
 
@@ -253,6 +268,11 @@ async def validate_wordlist(ctx: Context, wordlist: str) -> Union[str, None]:
         elif wordlist in wordlist_results:
             logger.info("Validated wordlist %s", wordlist)
         else:
+            # Intentional fallback (shyhurricane-wuo): when no exact filename
+            # match exists, use the last wordlist found. Some LLMs do not
+            # reliably select a wordlist, so scanning with any discovered
+            # wordlist is preferable to failing. Do not change to None/default
+            # without re-checking LLM behaviour.
             original_wordlist = wordlist
             for found_wordlist in wordlist_results:
                 wordlist = found_wordlist

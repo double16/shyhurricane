@@ -101,10 +101,12 @@ def java_environment():
     return env
 
 
-def neo4j_command(directory, home, port, windows):
+def neo4j_command(directory, home, port, windows, *, auth_enabled=None):
     from shyhurricane.graph.database import memory_environment
 
     env = java_environment()
+    if auth_enabled is None:
+        auth_enabled = bool(env.get("NEO4J_PASSWORD"))
     config = directory / "conf"
     config.mkdir(exist_ok=True)
     settings = {
@@ -118,7 +120,7 @@ def neo4j_command(directory, home, port, windows):
         "server.http.enabled": "false",
         "server.https.enabled": "false",
         "dbms.usage_report.enabled": "false",
-        "dbms.security.auth_enabled": str(bool(env.get("NEO4J_PASSWORD"))).lower(),
+        "dbms.security.auth_enabled": str(bool(auth_enabled)).lower(),
     }
     for item in memory_environment():
         key, value = item.removeprefix("NEO4J_").split("=", 1)
@@ -132,50 +134,238 @@ def neo4j_command(directory, home, port, windows):
         ]
         module = 'Import-Module (Join-Path $env:NEO4J_HOME "bin/Neo4j-Management.psd1"); '
         command = powershell + [module + "exit (Invoke-Neo4j console)"]
-        admin = powershell + [module + "exit (Invoke-Neo4jAdmin dbms set-initial-password $env:NEO4J_INIT_PASSWORD)"]
-        admin_env = {**env, "NEO4J_INIT_PASSWORD": password} if password else env
     else:
         command = [str(home / "bin" / "neo4j"), "console"]
-        admin = [str(home / "bin" / "neo4j-admin"), "dbms", "set-initial-password", password]
-        admin_env = env
-    if password and not (directory / "store" / "databases" / "system").exists():
-        logfile = directory / "logs" / "console.log"
-        try:
-            with logfile.open("ab") as log:
-                result = subprocess.run(admin, env=admin_env, stdout=log, stderr=log, timeout=60, check=False)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(f"Neo4j password initialization timed out. See {logfile}") from None
-        if result.returncode:
-            raise RuntimeError(f"Neo4j password initialization failed. See {logfile}")
+    if password and auth_enabled and not (directory / "store" / "databases" / "system").exists():
+        _set_neo4j_initial_password(directory, home, windows, env, password)
     return command, env
 
 
-def ready(database, endpoint):
+def _set_neo4j_initial_password(directory, home, windows, base_env, password):
+    # Unix neo4j-admin accepts the password only as a positional argv
+    # element: it ignores NEO4J_INIT_PASSWORD and rejects no-argument /
+    # stdin prompts (verified against Neo4j 2026.10.0 and 2026.10.2).
+    # Windows has no argv form, so keep the PowerShell $env expansion.
+    # This runs only before the first start, while no system store
+    # exists, because set-initial-password is initial-only.
+    if windows:
+        powershell = [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+        ]
+        module = 'Import-Module (Join-Path $env:NEO4J_HOME "bin/Neo4j-Management.psd1"); '
+        admin = powershell + [module + "exit (Invoke-Neo4jAdmin dbms set-initial-password $env:NEO4J_INIT_PASSWORD)"]
+        admin_env = {**base_env, "NEO4J_INIT_PASSWORD": password}
+    else:
+        admin = [str(home / "bin" / "neo4j-admin"), "dbms", "set-initial-password", password]
+        admin_env = base_env
+    logfile = directory / "logs" / "console.log"
+    logfile.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with logfile.open("ab") as log:
+            result = subprocess.run(
+                admin, env=admin_env,
+                stdout=log, stderr=log, timeout=60, check=False,
+            )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Neo4j password initialization timed out. See {logfile}") from None
+    if result.returncode:
+        raise RuntimeError(f"Neo4j password initialization failed. See {logfile}")
+
+
+def _qdrant_get_json(endpoint, path):
+    url = f"http://{endpoint}/{path}" if path else f"http://{endpoint}/"
+    with urlopen(url, timeout=2) as response:
+        status = getattr(response, "status", None)
+        if isinstance(status, int) and status != 200:
+            raise ValueError(f"Qdrant {path or '/'} returned HTTP {status}")
+        payload = response.read()
+    try:
+        parsed = json.loads(payload)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Qdrant {path or '/'} did not return JSON") from error
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Qdrant {path or '/'} did not return a JSON object")
+    return parsed
+
+
+def _qdrant_ready(endpoint):
+    with urlopen(f"http://{endpoint}/readyz", timeout=2) as response:
+        response.read()
+    # A bare HTTP 200 proves nothing: only Qdrant serves a root document
+    # identifying itself by title and version.
+    root = _qdrant_get_json(endpoint, "")
+    title = root.get("title")
+    version = root.get("version")
+    if not isinstance(title, str) or "qdrant" not in title.lower() or not isinstance(version, str) or not version:
+        raise ValueError("Qdrant root endpoint did not identify a Qdrant server")
+    payload = _qdrant_get_json(endpoint, "collections")
+    if "status" in payload and payload["status"] != "ok":
+        raise ValueError("Qdrant /collections did not report ok")
+    result = payload.get("result", payload)
+    collections = result.get("collections") if isinstance(result, dict) else None
+    if not isinstance(collections, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]
+        for item in collections
+    ):
+        raise ValueError("Qdrant /collections did not return a collections list")
+
+
+def ready(database, endpoint, *, unauthenticated=False):
     if database == "neo4j":
         from neo4j import GraphDatabase
 
-        password = os.environ.get("NEO4J_PASSWORD")
-        auth = (os.environ.get("NEO4J_USERNAME", "neo4j"), password) if password else None
+        if unauthenticated:
+            auth = None
+        else:
+            password = os.environ.get("NEO4J_PASSWORD")
+            auth = (os.environ.get("NEO4J_USERNAME", "neo4j"), password) if password else None
         with GraphDatabase.driver(endpoint, auth=auth, connection_timeout=2, max_transaction_retry_time=0) as driver:
             driver.execute_query("RETURN 1", database_="neo4j")
     else:
-        for path in ("readyz", "collections"):
-            with urlopen(f"http://{endpoint}/{path}", timeout=2) as response:
-                response.read()
+        _qdrant_ready(endpoint)
 
 
-def wait_ready(database, endpoint, process, logfile, stopping):
+def _is_auth_error(error):
+    from neo4j.exceptions import AuthError
+
+    return isinstance(error, AuthError)
+
+
+def wait_ready(database, endpoint, process, logfile, stopping, *, unauthenticated=False):
     deadline = time.monotonic() + 120
     while not stopping.is_set() and time.monotonic() < deadline and process.poll() is None:
         try:
-            ready(database, endpoint)
+            ready(database, endpoint, unauthenticated=unauthenticated)
             return
-        except Exception:
+        except Exception as error:
+            # A credential rejection is definitive: retrying cannot help,
+            # and the caller may need to rotate the password while stopped.
+            # An unauthenticated probe has no credentials to reject, so
+            # keep polling it until the child exits or the deadline passes.
+            if database == "neo4j" and not unauthenticated and _is_auth_error(error):
+                raise
             stopping.wait(0.5)
     raise RuntimeError(f"{database} exited or did not become ready. See {logfile}")
 
 
-def start_database(root, database, processes, stopping):
+def _alter_neo4j_password(endpoint, password):
+    from neo4j import GraphDatabase
+
+    # Bound parameter only: never interpolate the password into Cypher.
+    with GraphDatabase.driver(endpoint, auth=None, connection_timeout=2, max_transaction_retry_time=0) as driver:
+        driver.execute_query(
+            "ALTER USER neo4j SET PASSWORD $password", {"password": password}, database_="neo4j",
+        )
+
+
+_START_ATTEMPTS = 3
+
+
+class _PortRace(RuntimeError):
+    """An allocated port was taken before the child could bind it."""
+
+
+def _port_available(port):
+    try:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    return True
+
+
+def _spawn_child(args, env, directory, logfile, windows, processes):
+    with logfile.open("ab") as log:
+        process = subprocess.Popen(
+            args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            start_new_session=not windows, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
+        )
+    processes.append(process)
+    return process
+
+
+def _stop_rotation_process(process, processes):
+    try:
+        stop_process(process)
+    except subprocess.TimeoutExpired:
+        if process in processes:
+            processes.remove(process)
+        raise RuntimeError(f"Neo4j password rotation failed: child PID {process.pid} did not stop") from None
+    if process in processes:
+        processes.remove(process)
+
+
+def _try_restore_auth_config(directory, home, port, windows):
+    try:
+        neo4j_command(directory, home, port, windows, auth_enabled=True)
+    except Exception as error:
+        return error
+    return None
+
+
+def _rotate_neo4j_password(directory, home, windows, port, endpoint, logfile, processes, stopping, password,
+                           process):
+    """Rotate the stored neo4j password to ``password``.
+
+    Uses the official password-recovery procedure: stop the server,
+    disable authentication, relaunch on the loopback-only bind, set the
+    password with a bound Cypher parameter, then restore authentication
+    and relaunch. The auth-disabled window is bounded to this sequence
+    (and to 127.0.0.1, via ``server.default_listen_address``).
+    """
+    _stop_rotation_process(process, processes)
+    try:
+        disabled_args, disabled_env = neo4j_command(directory, home, port, windows, auth_enabled=False)
+    except Exception as error:
+        raise RuntimeError(f"Neo4j password rotation failed while disabling authentication: {error}") from error
+    try:
+        disabled_process = _spawn_child(disabled_args, disabled_env, directory, logfile, windows, processes)
+    except Exception as error:
+        restore_error = _try_restore_auth_config(directory, home, port, windows)
+        if restore_error is not None:
+            raise RuntimeError(
+                f"Neo4j password rotation failed ({error}) and restoring authentication "
+                f"configuration failed ({restore_error}). See {logfile}",
+            ) from restore_error
+        raise RuntimeError(f"Neo4j password rotation failed while starting without authentication: {error}") from error
+    try:
+        wait_ready("neo4j", endpoint, disabled_process, logfile, stopping, unauthenticated=True)
+        _alter_neo4j_password(endpoint, password)
+    except Exception as error:
+        try:
+            stop_process(disabled_process)
+        except Exception:
+            pass
+        finally:
+            if disabled_process in processes:
+                processes.remove(disabled_process)
+        restore_error = _try_restore_auth_config(directory, home, port, windows)
+        if restore_error is not None:
+            raise RuntimeError(
+                f"Neo4j password rotation failed ({error}) and restoring authentication "
+                f"configuration failed ({restore_error}). See {logfile}",
+            ) from restore_error
+        raise RuntimeError(f"Neo4j password rotation failed. See {logfile}") from error
+    try:
+        _stop_rotation_process(disabled_process, processes)
+    except RuntimeError as stop_error:
+        restore_error = _try_restore_auth_config(directory, home, port, windows)
+        if restore_error is not None:
+            raise RuntimeError(
+                f"Neo4j password rotation failed ({stop_error}) and restoring authentication "
+                f"configuration failed ({restore_error}). See {logfile}",
+            ) from restore_error
+        raise
+    try:
+        enabled_args, enabled_env = neo4j_command(directory, home, port, windows, auth_enabled=True)
+    except Exception as error:
+        raise RuntimeError(f"Neo4j password rotation failed while re-enabling authentication: {error}") from error
+    final_process = _spawn_child(enabled_args, enabled_env, directory, logfile, windows, processes)
+    wait_ready("neo4j", endpoint, final_process, logfile, stopping)
+    return endpoint
+
+
+def _launch_database(root, database, processes, stopping, *, state=None):
     system = platform.system()
     windows = system == "Windows"
     directory = root / "databases" / database
@@ -184,10 +374,12 @@ def start_database(root, database, processes, stopping):
     logfile.parent.mkdir(exist_ok=True)
     if database == "neo4j":
         port, = ports(1)
+        allocated_ports = [port]
         args, env = neo4j_command(directory, home, port, windows)
         endpoint = f"bolt://127.0.0.1:{port}"
     else:
         port, grpc = ports(2)
+        allocated_ports = [port, grpc]
         config = directory / "qdrant.yaml"
         config.write_text(yaml.safe_dump({
             "storage": {"storage_path": str(directory / "store"), "snapshots_path": str(directory / "snapshots")},
@@ -203,14 +395,58 @@ def start_database(root, database, processes, stopping):
             QDRANT__STORAGE__SNAPSHOTS_PATH=str(directory / "snapshots"),
         )
         endpoint = f"127.0.0.1:{port}"
-    with logfile.open("ab") as log:
-        process = subprocess.Popen(
-            args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            start_new_session=not windows, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
-        )
-    processes.append(process)
-    wait_ready(database, endpoint, process, logfile, stopping)
-    return endpoint
+    # ports() releases its probe listeners before configuration, so a local
+    # process can claim a port meanwhile. Holding a listener would block
+    # the child itself, so re-probe immediately before spawning and let
+    # start_database retry with fresh ports if a port was taken.
+    if not all(_port_available(port) for port in allocated_ports):
+        raise _PortRace(f"Allocated {database} port was taken before launch")
+    # ``state`` is shared by every _launch_database attempt that
+    # start_database makes, so rotation happens at most once per
+    # start_database call even when a later attempt fails non-auth.
+    if state is None:
+        state = {}
+    while True:
+        process = _spawn_child(args, env, directory, logfile, windows, processes)
+        try:
+            wait_ready(database, endpoint, process, logfile, stopping)
+            return endpoint
+        except Exception as error:
+            password = os.environ.get("NEO4J_PASSWORD") if database == "neo4j" else None
+            if (
+                database != "neo4j" or state.get("rotated") or not password
+                or not _is_auth_error(error)
+                or not (directory / "store" / "databases" / "system").exists()
+            ):
+                raise
+            # The stored password differs from NEO4J_PASSWORD. Mark the
+            # rotation before attempting it, then use the auth-disabled
+            # recovery procedure; set-initial-password is initial-only.
+            state["rotated"] = True
+            return _rotate_neo4j_password(
+                directory, home, windows, port, endpoint, logfile, processes, stopping, password, process,
+            )
+
+
+def start_database(root, database, processes, stopping):
+    # Retry only port races and children that exited before readiness (the
+    # bind-failure signature); a still-running child, a launch error, or
+    # stopping must surface instead of leaking or masking a real failure.
+    attempt = 0
+    state: dict[str, bool] = {}
+    while True:
+        attempt += 1
+        before = len(processes)
+        try:
+            return _launch_database(root, database, processes, stopping, state=state)
+        except _PortRace:
+            if attempt >= _START_ATTEMPTS:
+                raise
+        except RuntimeError:
+            if attempt >= _START_ATTEMPTS or len(processes) == before or processes[-1].poll() is None:
+                raise
+            processes.pop()
+        logger.warning("%s launch attempt %d failed; retrying with fresh ports", database, attempt)
 
 
 def stop_process(process, *, force=True):
@@ -382,6 +618,7 @@ def recover_guardian_record(path, command):
     if type(pid) is not int or pid <= 0 or type(created) not in (int, float) or not 0 < created < float("inf"):
         raise ValueError("Invalid guardian process identity")
 
+    dead = False
     try:
         process = psutil.Process(pid)
         if process.create_time() != created:
@@ -389,10 +626,22 @@ def recover_guardian_record(path, command):
         # A surviving guardian can still use the interpreter from before an upgrade.
         if process.cmdline()[1:] != command[1:]:
             raise ValueError("Guardian process command line does not match")
+    except psutil.NoSuchProcess:
+        # The guardian process is dead, so the record is stale regardless
+        # of `created` (including a future timestamp from clock skew).
+        # On the same boot a database child can outlive its guardian, but
+        # the record itself can never belong to a live guardian; clearing
+        # it lets recover_database start a fresh guardian.
+        dead = True
     except (psutil.Error, ValueError):
-        # On the same boot a database child can outlive its guardian.
+        # A process exists but its identity cannot be verified (or the pid
+        # was reused). Only a record from a previous boot can be cleared
+        # unconditionally: no process from that boot can still be running.
+        # On the same boot, refuse rather than clear a live guardian's record.
         if created >= psutil.boot_time():
             raise
+        dead = True
+    if dead:
         with portalocker.Lock(path.with_name("guardian.lock"), timeout=0, fail_when_locked=True):
             try:
                 current = path.read_text(encoding="utf-8")
@@ -401,7 +650,7 @@ def recover_guardian_record(path, command):
             if current != contents:
                 raise ValueError("Guardian record changed during recovery")
             path.unlink()
-        logger.info("Removed stale database guardian record from a previous boot at %s", path)
+        logger.info("Removed stale database guardian record at %s", path)
         return None
     return record
 

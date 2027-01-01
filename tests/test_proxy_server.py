@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import contextlib
+import logging
 import shutil
 import ssl
 import tempfile
@@ -180,6 +181,39 @@ async def test_replay_proxy_header_body_and_response_helpers():
     assert b"https://one" in writer.data
 
 
+def test_not_found_html_escapes_requested_and_recommended_urls():
+    body = srv.ReplayProxy.not_found_html(
+        'https://example.com/"><script>alert(1)</script>',
+        ['https://example.com/<b>"quoted"</b>', "https://example.com/it's"],
+    )
+
+    assert "<script>" not in body
+    assert "</script>" not in body
+    assert "<b>" not in body
+    assert '"><script>' not in body
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
+    assert 'href="https://example.com/&lt;b&gt;&quot;quoted&quot;&lt;/b&gt;"' in body
+    assert ">https://example.com/&lt;b&gt;&quot;quoted&quot;&lt;/b&gt;</a>" in body
+    assert "&#x27;" in body
+
+
+def test_not_found_html_keeps_normal_urls_as_working_links():
+    body = srv.ReplayProxy.not_found_html(
+        "https://example.com/missing",
+        ["https://example.com/", "https://example.com/alt?x=1&y=2"],
+    )
+
+    assert "<p>https://example.com/missing not found. Try one of these:</p>" in body
+    assert '<li><a href="https://example.com/">https://example.com/</a></li>' in body
+    assert '<a href="https://example.com/alt?x=1&amp;y=2">https://example.com/alt?x=1&amp;y=2</a>' in body
+    assert body.startswith("<html><head><title>Not Found</title></head>")
+    assert body.endswith("</ul></body></html>\n")
+
+    empty = srv.ReplayProxy.not_found_html("https://example.com/missing", [])
+    assert "<li>" not in empty
+    assert "<ul>\n</ul>" in empty
+
+
 @pytest.mark.asyncio
 async def test_replay_proxy_write_http11_response_filters_hop_headers_and_404():
     writer = DummyWriter()
@@ -222,6 +256,118 @@ def test_cert_authority_creates_ca_mints_leaf_and_uses_cache(tmp_path):
     assert Path(tmp_path, "example.com.pem").exists()
     assert ctx is cached
     assert sslobj.context is ctx
+
+
+def _nested_cert_dir(tmp_path):
+    cert_dir = tmp_path / "a" / "b" / "certs"
+    cert_dir.mkdir(parents=True)
+    return cert_dir
+
+
+@pytest.mark.parametrize("payload", [
+    "../../evil",
+    "../evil",
+    "..",
+    ".",
+    "a/b",
+    "a\\b",
+    "..\\evil",
+    "/absolute/evil",
+    "example.com/evil",
+    "example.com\\evil",
+    "",
+    "bad_host.example.com",
+    "bad host.example.com",
+    "-bad.example.com",
+    "bad-.example.com",
+    "a..b.example.com",
+    ".example.com",
+    "example.com.",
+    "a" * 64 + ".example.com",
+    "a." * 130,
+    "256.1.1.1",
+    "1.2.3",
+    "not::1",
+    "[::1",
+    "::1]",
+    "[example.com]",
+    "[::1]:443",
+    "fe80::1%eth0",
+    "[fe80::1%eth0]",
+    "example.com\x00",
+    "example.com\n",
+    "%2e%2e%2fevil",
+])
+def test_mint_ctx_for_host_rejects_traversal_and_invalid_hosts(tmp_path, payload):
+    cert_dir = _nested_cert_dir(tmp_path)
+    ca = srv.CertAuthority(cert_dir=cert_dir)
+    before = {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")}
+
+    with pytest.raises(ValueError):
+        ca.mint_ctx_for_host(payload)
+
+    after = {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")}
+    assert after == before
+    assert not (tmp_path / "a" / "evil.key").exists()
+    assert not (tmp_path / "a" / "evil.pem").exists()
+    assert ca._contexts == {}
+
+
+def test_mint_ctx_for_host_rejects_non_string(tmp_path):
+    ca = srv.CertAuthority(cert_dir=_nested_cert_dir(tmp_path))
+
+    with pytest.raises(ValueError):
+        ca.mint_ctx_for_host(None)
+
+
+def test_sni_cb_rejects_invalid_host_without_writing_files(tmp_path):
+    cert_dir = _nested_cert_dir(tmp_path)
+    ca = srv.CertAuthority(cert_dir=cert_dir)
+    before = {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")}
+
+    class SslObj:
+        context = None
+
+    sslobj = SslObj()
+    ca._sni_cb(sslobj, "../../evil", ca.base_ctx)
+
+    assert sslobj.context is None
+    assert {str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")} == before
+
+
+def test_cert_paths_for_host_containment(tmp_path):
+    cert_path, key_path = srv._cert_paths_for_host(tmp_path, "example.com")
+
+    assert cert_path.parent == tmp_path.resolve()
+    assert key_path.parent == tmp_path.resolve()
+    assert cert_path.name == "example.com.pem"
+    assert key_path.name == "example.com.key"
+
+    with pytest.raises(ValueError):
+        srv._cert_paths_for_host(tmp_path, "../../evil")
+
+
+def test_mint_ctx_for_host_accepts_dns_ip_and_bracketed_ipv6(tmp_path):
+    cert_dir = _nested_cert_dir(tmp_path)
+    ca = srv.CertAuthority(cert_dir=cert_dir)
+
+    assert srv.split_authority("example.com:443") == ("example.com", "443")
+    assert srv.split_authority("example.com") == ("example.com", "")
+    assert srv.split_authority("[::1]:443") == ("::1", "443")
+
+    for host in ("example.com", "sub.example.com", "localhost", "127.0.0.1", "::1"):
+        ca.mint_ctx_for_host(host)
+    assert ca.mint_ctx_for_host("[::1]") is ca.mint_ctx_for_host("::1")
+
+    for filename in (
+        "example.com.pem", "example.com.key",
+        "sub.example.com.pem", "localhost.pem",
+        "127.0.0.1.pem", "127.0.0.1.key",
+        "::1.pem", "::1.key",
+    ):
+        assert Path(cert_dir, filename).exists(), filename
+    # Every file under the parent lives inside cert_dir.
+    assert all(path.is_relative_to(cert_dir.resolve()) for path in tmp_path.rglob("*") if path.is_file())
 
 
 def test_cert_authority_requires_cryptography(monkeypatch, tmp_path):
@@ -612,6 +758,21 @@ async def test_connect_ipv6_authority_is_not_split_on_colons():
 
 
 @pytest.mark.asyncio
+async def test_connect_rejects_invalid_host_without_establishing_tunnel():
+    class BadCA:
+        def mint_ctx_for_host(self, host):
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+
+    writer = await run_connect(
+        srv.ReplayProxy(DummyStore({}), BadCA()), "../../evil:443",
+        b"GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n")
+
+    assert b"HTTP/1.1 200 Connection Established" not in writer.data
+    assert b"HTTP/1.1 500 Internal Server Error" in writer.data
+    assert writer.closed is True
+
+
+@pytest.mark.asyncio
 async def test_handle_plain_http_is_case_insensitive_for_host_and_scheme():
     reader = asyncio.StreamReader()
     reader.feed_data(b"GET HTTP://example.com/hello HTTP/1.1\r\nhost: example.com\r\n\r\n")
@@ -635,6 +796,46 @@ async def test_read_body_http11_is_case_insensitive():
     chunked.feed_data(b"4\r\nWiki\r\n0\r\n\r\n")
     chunked.feed_eof()
     assert await srv.ReplayProxy.read_body_http11(chunked, {"transfer-encoding": "chunked"}) == b"Wiki"
+
+
+@pytest.mark.asyncio
+async def test_drain_body_http11_streams_large_content_length_without_buffering():
+    body = b"x" * 200_000
+    reader = asyncio.StreamReader()
+    reader.feed_data(body)
+    reader.feed_eof()
+    assert await srv.ReplayProxy.drain_body_http11(reader, {"Content-Length": str(len(body))}, chunk_size=1024) == len(body)
+    assert reader.at_eof()
+
+
+@pytest.mark.asyncio
+async def test_drain_body_http11_streams_large_chunked_body():
+    payload = b"y" * 100_000
+    wire = b"".join(
+        f"{len(payload[i:i + 4096]):x}\r\n".encode() + payload[i:i + 4096] + b"\r\n"
+        for i in range(0, len(payload), 4096)
+    ) + b"0\r\n\r\n"
+    reader = asyncio.StreamReader()
+    reader.feed_data(wire)
+    reader.feed_eof()
+    assert await srv.ReplayProxy.drain_body_http11(reader, {"Transfer-Encoding": "chunked"}, chunk_size=1024) == len(payload)
+    assert reader.at_eof()
+
+
+@pytest.mark.asyncio
+async def test_inner_http11_discards_large_post_body_and_responds():
+    body = b"z" * 150_000
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: "
+                     + str(len(body)).encode() + b"\r\n\r\n" + body)
+    reader.feed_eof()
+    writer = DummyWriter()
+    store = DummyStore({("POST", "https://example.com/submit"): (200, {}, b"ok")})
+
+    await srv.ReplayProxy.handle_inner_http11(reader, writer, "example.com", store)
+
+    assert b"HTTP/1.1 200 OK" in writer.data
+    assert writer.closed is True
 
 
 @pytest.mark.asyncio
@@ -678,6 +879,314 @@ async def test_write_http11_response_does_not_drop_substring_header_names():
     await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
 
     assert b"Content: keep-me" in writer.data
+
+
+def _header_lines(response: bytes) -> list[bytes]:
+    head = response.split(b"\r\n\r\n", 1)[0]
+    return head.split(b"\r\n")[1:]
+
+
+@pytest.mark.asyncio
+async def test_write_http11_response_drops_crlf_in_header_value(caplog):
+    writer = DummyWriter()
+    store = DummyStore({
+        ("GET", "http://example.com/"): (200, {
+            "Content-Type": "text/plain",
+            "Set-Cookie": "a=b\r\nInjected: x",
+            "X-Good": "yes",
+            "Connection": "keep-alive",
+        }, b"ok"),
+    })
+
+    with caplog.at_level(logging.WARNING, logger=srv.__name__):
+        await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    response = bytes(writer.data)
+    assert b"Injected" not in response
+    assert b"Set-Cookie" not in response
+    assert _header_lines(response) == [
+        b"Content-Type: text/plain",
+        b"X-Good: yes",
+        b"Content-Length: 2",
+        b"Connection: close",
+    ]
+    assert response.endswith(b"\r\n\r\nok")
+    assert any("Set-Cookie" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("bad_headers", [
+    {"Bad\r\nInjected": "x", "X-Good": "yes"},
+    {"Bad\nName": "x", "X-Good": "yes"},
+    {"Bad Name": "x", "X-Good": "yes"},
+    {"": "x", "X-Good": "yes"},
+    {"X-Bad": "a\rb", "X-Good": "yes"},
+    {"X-Bad": "a\nb", "X-Good": "yes"},
+    {"X-Bad": "a\x00b", "X-Good": "yes"},
+    {"X-Bad": "a\x01b", "X-Good": "yes"},
+    {"X-Bad": "a\x1fb", "X-Good": "yes"},
+    {"X-Bad": "a\x7fb", "X-Good": "yes"},
+    {"Content-Type": "text/plain\r\nInjected: x"},
+    {"X-Bad": "euro \u20ac", "X-Good": "yes"},
+])
+@pytest.mark.asyncio
+async def test_write_http11_response_drops_invalid_header_names_and_values(bad_headers):
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (200, bad_headers, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    response = bytes(writer.data)
+    assert b"Injected" not in response
+    assert b"Bad" not in response
+    assert b"X-Bad" not in response
+    assert b"Content-Type: text/plain" not in response
+    assert b"Content-Type: application/octet-stream" in response
+    assert response.endswith(b"\r\n\r\nok")
+
+
+@pytest.mark.asyncio
+async def test_write_http11_response_replays_normal_headers_unchanged_in_order():
+    writer = DummyWriter()
+    headers = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Tab": "a\tb",
+        "X-Latin1": "caf\u00e9",
+        "X-Empty": "",
+    }
+    store = DummyStore({("GET", "http://example.com/"): (200, headers, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    assert _header_lines(bytes(writer.data)) == [
+        b"Content-Type: text/html; charset=utf-8",
+        b"Cache-Control: no-store",
+        b"X-Tab: a\tb",
+        "X-Latin1: caf\u00e9".encode("iso-8859-1"),
+        b"X-Empty: ",
+        b"Content-Length: 2",
+        b"Connection: close",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_h2_send_response_drops_crlf_and_control_headers():
+    class Conn:
+        max_outbound_frame_size = 1024
+
+        def __init__(self):
+            self.headers = []
+            self.ended = []
+
+        def send_headers(self, stream_id, headers, end_stream=False):
+            self.headers.append((stream_id, headers, end_stream))
+
+        def send_data(self, stream_id, data, end_stream=False):
+            pass
+
+        def end_stream(self, stream_id):
+            self.ended.append(stream_id)
+
+        def local_flow_control_window(self, stream_id):
+            return 100
+
+        def data_to_send(self):
+            return b"frame"
+
+    class Transport:
+        def __init__(self):
+            self.data = bytearray()
+
+        def write(self, data):
+            self.data.extend(data)
+
+    conn = Conn()
+    await srv.ReplayProxy._h2_send_response(
+        conn, asyncio.StreamReader(), Transport(), 1, 200,
+        {"Content-Type": "text/plain\r\nInjected: x", "Set-Cookie": "a=b\x01c",
+         "Bad Name": "x", "X-Good": "yes", "Connection": "close"},
+        b"ok",
+    )
+
+    sent = conn.headers[0][1]
+    assert sent == [(":status", "200"), ("x-good", "yes"), ("content-type", "application/octet-stream")]
+
+
+class _H2CaptureConn:
+    max_outbound_frame_size = 1024
+
+    def __init__(self):
+        self.headers = []
+        self.ended = []
+
+    def send_headers(self, stream_id, headers, end_stream=False):
+        self.headers.append((stream_id, headers, end_stream))
+
+    def send_data(self, stream_id, data, end_stream=False):
+        pass
+
+    def end_stream(self, stream_id):
+        self.ended.append(stream_id)
+
+    def local_flow_control_window(self, stream_id):
+        return 100
+
+    def data_to_send(self):
+        return b"frame"
+
+
+class _H2CaptureTransport:
+    def __init__(self):
+        self.data = bytearray()
+
+    def write(self, data):
+        self.data.extend(data)
+
+
+async def _h2_sent_headers(status, headers, body=b"ok"):
+    conn = _H2CaptureConn()
+    await srv.ReplayProxy._h2_send_response(conn, asyncio.StreamReader(), _H2CaptureTransport(), 1, status,
+                                            headers, body)
+    return conn.headers[0][1]
+
+
+@pytest.mark.parametrize("bad_name", ["X-Good\n", "X-Good\r", "X-Good\r\n", "X-Good\nInjected", "\nX-Good"])
+def test_is_safe_header_rejects_trailing_cr_lf_in_name(bad_name):
+    assert srv._is_safe_header("X-Good", "x")
+    assert not srv._is_safe_header(bad_name, "x")
+    assert not srv._is_safe_header("X-Good", "x\n")
+
+
+@pytest.mark.parametrize("bad_name", ["X-Good\n", "X-Good\r", "X-Good\r\n"])
+@pytest.mark.asyncio
+async def test_write_http11_response_drops_trailing_cr_lf_header_names(bad_name):
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (200, {bad_name: "evil", "X-Good": "yes"}, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    response = bytes(writer.data)
+    assert b"evil" not in response
+    assert b"Injected" not in response
+    assert _header_lines(response) == [
+        b"X-Good: yes",
+        b"Content-Type: application/octet-stream",
+        b"Content-Length: 2",
+        b"Connection: close",
+    ]
+
+
+@pytest.mark.parametrize("bad_name", ["X-Good\n", "X-Good\r", "X-Good\r\n"])
+@pytest.mark.asyncio
+async def test_h2_send_response_drops_trailing_cr_lf_header_names(bad_name):
+    sent = await _h2_sent_headers(200, {bad_name: "evil", "X-Good": "yes"})
+
+    assert sent == [(":status", "200"), ("x-good", "yes"), ("content-type", "application/octet-stream")]
+
+
+@pytest.mark.parametrize("bad_status", [
+    "200\r\nInjected: x",
+    "200\nInjected: x",
+    "not-a-status",
+    "",
+    None,
+    42,
+    600,
+    999,
+    200.0,
+    True,
+])
+@pytest.mark.asyncio
+async def test_write_http11_response_falls_back_for_invalid_status(bad_status):
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (bad_status, {"X-Good": "yes"}, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    response = bytes(writer.data)
+    assert response.split(b"\r\n", 1)[0] == b"HTTP/1.1 200 OK"
+    assert b"Injected" not in response
+    assert _header_lines(response) == [
+        b"X-Good: yes",
+        b"Content-Type: application/octet-stream",
+        b"Content-Length: 2",
+        b"Connection: close",
+    ]
+
+
+@pytest.mark.parametrize("status,expected", [(201, b"HTTP/1.1 201 Created"), ("202", b"HTTP/1.1 202 Accepted")])
+@pytest.mark.asyncio
+async def test_write_http11_response_replays_valid_status(status, expected):
+    writer = DummyWriter()
+    store = DummyStore({("GET", "http://example.com/"): (status, {"X-Good": "yes"}, b"ok")})
+
+    await srv.ReplayProxy.write_http11_response("http://example.com/", "GET", writer, store)
+
+    assert bytes(writer.data).split(b"\r\n", 1)[0] == expected
+
+
+@pytest.mark.parametrize("bad_status", [
+    "200\r\nInjected: x",
+    "200\nInjected: x",
+    "not-a-status",
+    "",
+    None,
+    42,
+    600,
+    200.0,
+    True,
+])
+@pytest.mark.asyncio
+async def test_h2_send_response_falls_back_for_invalid_status(bad_status):
+    sent = await _h2_sent_headers(bad_status, {"X-Good": "yes"})
+
+    assert sent[0] == (":status", "200")
+    assert sent == [(":status", "200"), ("x-good", "yes"), ("content-type", "application/octet-stream")]
+
+
+@pytest.mark.parametrize("status,expected", [(201, "201"), ("202", "202"), (418, "418")])
+@pytest.mark.asyncio
+async def test_h2_send_response_replays_valid_status(status, expected):
+    sent = await _h2_sent_headers(status, {"X-Good": "yes"})
+
+    assert sent[0] == (":status", expected)
+
+
+@pytest.mark.parametrize("status,default,expected", [
+    (200, 404, 200),
+    ("201", 404, 201),
+    ("bogus", 404, 404),
+    ("200\r\nInjected: x", 200, 200),
+    (None, 404, 404),
+    (True, 404, 404),
+    (99, 404, 404),
+    (600, "nope", 200),
+])
+def test_coerce_status_validates_status_and_default(status, default, expected):
+    assert srv._coerce_status(status, default=default) == expected
+
+
+@pytest.mark.asyncio
+async def test_content_store_lookup_coerces_invalid_status_code():
+    class Record:
+        def __init__(self, status_code):
+            self.payload = {"content": "hello",
+                            "meta": {"response_headers": '{"Content-Type": "text/plain"}',
+                                     "status_code": status_code}}
+
+    class Client:
+        def __init__(self, record):
+            self.record = record
+
+        async def scroll(self, **kwargs):
+            return [self.record], None
+
+    for stored, expected in [("200\r\nInjected: x", 200), ("201", 201), ("bogus", 200), (42, 200)]:
+        store = srv.ContentStore(Client(Record(stored)))
+        assert await store.lookup("https://example.com/") == (expected, {"Content-Type": "text/plain"}, b"hello")
+
+    custom_default = srv.ContentStore(Client(Record("bogus")), default_status=404)
+    assert await custom_default.lookup("https://example.com/") == (404, {"Content-Type": "text/plain"}, b"hello")
 
 
 async def connect_tunnel(loop: asyncio.AbstractEventLoop, proxy_host, proxy_port, target_host, target_port, alpn=None):
@@ -875,3 +1384,174 @@ async def test_connect_https_h2_big_body(proxy_server):
 
     assert got_status == 200
     assert len(body) == 70000
+
+
+@pytest.mark.asyncio
+async def test_content_store_lookup_skips_malformed_records_and_serves_next():
+    class Record:
+        def __init__(self, payload):
+            self.payload = payload
+
+    class Client:
+        def __init__(self, records):
+            self.records = records
+            self.calls = []
+
+        async def scroll(self, **kwargs):
+            self.calls.append(kwargs)
+            return self.records, None
+
+    malformed = [
+        Record({"meta": {"status_code": 200}}),  # missing content
+        Record({"content": "bad"}),  # missing meta
+        Record({"content": "bad", "meta": "not-a-dict"}),
+        Record(None),  # payload not a dict
+        Record({"content": 123, "meta": {}}),  # content not str/bytes
+    ]
+    good = Record({"content": "hello", "meta": {"response_headers": '{"Content-Type": "text/plain"}',
+                                                "status_code": 201}})
+
+    client = Client(malformed + [good])
+    assert await srv.ContentStore(client).lookup("https://example.com/") == (
+        201, {"Content-Type": "text/plain"}, b"hello")
+    assert client.calls[0]["limit"] == 10
+
+    assert await srv.ContentStore(Client(malformed)).lookup("https://example.com/") is None
+
+
+@pytest.mark.asyncio
+async def test_content_store_lookup_handles_bytes_and_non_dict_headers():
+    class Record:
+        def __init__(self, payload):
+            self.payload = payload
+
+    class Client:
+        def __init__(self, record):
+            self.record = record
+
+        async def scroll(self, **kwargs):
+            return [self.record], None
+
+    assert await srv.ContentStore(Client(Record({"content": b"raw-bytes", "meta": {}}))).lookup(
+        "https://example.com/") == (200, {}, b"raw-bytes")
+    assert await srv.ContentStore(Client(Record(
+        {"content": b"not!!base64", "meta": {"response_headers": '{"Content-Transfer-Encoding": "base64"}'}}))).lookup(
+        "https://example.com/") == (200, {}, b"not!!base64")
+    assert await srv.ContentStore(Client(Record(
+        {"content": "hello", "meta": {"response_headers": '["not-a-dict"]'}}))).lookup(
+        "https://example.com/") == (200, {}, b"hello")
+
+
+@pytest.mark.asyncio
+async def test_content_store_recommend_urls_skips_malformed_records(monkeypatch):
+    class Record:
+        def __init__(self, payload):
+            self.payload = payload
+
+    async def fake_scroll_qdrant_collection(**kwargs):
+        yield Record({})
+        yield Record({"meta": "not-a-dict"})
+        yield Record({"meta": {"url": "https://example.com/no-netloc"}})
+        yield Record({"meta": {"netloc": "example.com:443"}})
+        yield Record({"meta": {"netloc": "example.com:443", "url": "https://example.com/good"}})
+        yield Record({"meta": {"netloc": "example.com:443", "url": "https://example.com/good/child"}})
+
+    monkeypatch.setattr(srv, "scroll_qdrant_collection", fake_scroll_qdrant_collection)
+    store = srv.ContentStore(object())
+
+    assert await store.recommend_urls("https://example.com/good") == {
+        "https://example.com/good", "https://example.com/good/child"}
+
+
+@pytest.mark.asyncio
+async def test_content_store_recommend_urls_skips_malformed_domains(monkeypatch):
+    class Record:
+        def __init__(self, payload):
+            self.payload = payload
+
+    async def fake_scroll_qdrant_collection(**kwargs):
+        yield Record(None)
+        yield Record({})
+        yield Record({"meta": {"url": "https://example.com/no-netloc"}})
+        yield Record({"meta": {"netloc": "bad host!!", "url": "https://bad.example.com/"}})
+        yield Record({"meta": {"netloc": "example.com:443", "url": "https://example.com/"}})
+
+    monkeypatch.setattr(srv, "scroll_qdrant_collection", fake_scroll_qdrant_collection)
+    store = srv.ContentStore(object())
+
+    assert await store.recommend_urls("not a url") == {"https://example.com:443"}
+
+
+@pytest.mark.asyncio
+async def test_content_store_recommend_urls_skips_malformed_cached_metas():
+    store = srv.ContentStore(object())
+    store.recommend_urls_cache["example.com:443"] = [
+        "not-a-dict",
+        {"netloc": 443, "url": "https://example.com/bad-type"},
+        {"netloc": "", "url": "https://example.com/empty"},
+        {"netloc": "example.com:443", "url": ""},
+        {"netloc": "example.com:443", "url": "https://example.com/cached"},
+    ]
+
+    assert await store.recommend_urls("https://example.com/cached") == {"https://example.com/cached"}
+
+
+@pytest.mark.asyncio
+async def test_handle_500_does_not_leak_exception_details(monkeypatch, caplog):
+    async def fail_response(*args, **kwargs):
+        raise RuntimeError("KeyError('content') secret-detail")
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"GET http://example.com/error HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    reader.feed_eof()
+    writer = DummyWriter()
+    proxy = srv.ReplayProxy(DummyStore({}), ca=object())
+    monkeypatch.setattr(srv.ReplayProxy, "write_http11_response", fail_response)
+
+    with caplog.at_level(logging.ERROR, logger=srv.__name__):
+        await proxy.handle(reader, writer)
+
+    response = bytes(writer.data)
+    assert b"HTTP/1.1 500 Internal Server Error" in response
+    assert b"Internal Server Error\n" in response
+    assert b"secret-detail" not in response
+    assert b"KeyError" not in response
+    assert b"proxy error:" not in response
+    assert any(record.exc_info for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_connect_rejects_invalid_host_without_leaking_error_details():
+    class BadCA:
+        def mint_ctx_for_host(self, host):
+            raise ValueError(f"invalid host for certificate minting: {host!r}")
+
+    writer = await run_connect(
+        srv.ReplayProxy(DummyStore({}), BadCA()), "../../evil:443",
+        b"GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n")
+
+    assert b"HTTP/1.1 500 Internal Server Error" in writer.data
+    assert b"invalid host" not in writer.data
+    assert b"proxy error:" not in writer.data
+
+
+@pytest.mark.asyncio
+async def test_handle_h2_connection_500_does_not_leak_exception_details():
+    class BrokenStore(DummyStore):
+        async def lookup(self, url: str, method: str = "GET"):
+            raise RuntimeError("KeyError('content') secret-detail")
+
+    writer = await run_h2_request(
+        BrokenStore({}),
+        [
+            (":method", "GET"),
+            (":authority", "example.com"),
+            (":scheme", "https"),
+            (":path", "/error"),
+        ],
+    )
+
+    assert writer.transport.data
+    assert b"secret-detail" not in writer.transport.data
+    assert b"KeyError" not in writer.transport.data
+    assert b"proxy error:" not in writer.transport.data

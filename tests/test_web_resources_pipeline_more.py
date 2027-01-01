@@ -122,6 +122,26 @@ def test_request_response_to_document_creates_content_network_and_form_docs():
     assert len(sparse.documents) == 3
 
 
+@pytest.mark.parametrize("url,expected_netloc,expected_host,expected_port", [
+    ("http://[::1]:8080/index.html", "[::1]:8080", "::1", 8080),
+    ("http://[2001:db8::1]:8443/index.html", "[2001:db8::1]:8443", "2001:db8::1", 8443),
+    ("https://example.com:443/index.html", "example.com:443", "example.com", 443),
+    ("http://127.0.0.1:8080/index.html", "127.0.0.1:8080", "127.0.0.1", 8080),
+])
+def test_request_response_to_document_brackets_ipv6_netloc(url, expected_netloc, expected_host, expected_port):
+    embedder = Embedder()
+    sparse = Embedder()
+    converter = wrp.RequestResponseToDocument({"default": embedder, "content": embedder, "network": embedder,
+                                               "forms": embedder}, sparse)
+
+    docs = converter.run([request_response(url=url)])["documents"]
+
+    assert docs
+    assert all(doc.meta["netloc"] == expected_netloc for doc in docs)
+    assert all(doc.meta["host"] == expected_host for doc in docs)
+    assert all(doc.meta["port"] == expected_port for doc in docs)
+
+
 def test_request_response_to_document_skips_bad_url_and_binary_content():
     converter = wrp.RequestResponseToDocument({"default": Embedder(), "network": Embedder()}, Embedder())
 

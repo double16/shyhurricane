@@ -88,7 +88,9 @@ def test_candidate_paging_rechecks_under_short_explicit_transaction(tmp_path, mo
     tx.run.return_value.single.return_value = None
     cleanup = InventoryCleanup(store, path)
     assert not cleanup.step(deadline=2)
-    assert cleanup.candidate_after == ("099" if candidate_count == 100 else "")
+    # No candidate returned a row, so the cursor must not advance past the
+    # first ineligible candidate; the next pass retries the whole page.
+    assert cleanup.candidate_after == ""
     assert session.begin_transaction.call_count == candidate_count
     for call in session.begin_transaction.call_args_list:
         assert call.kwargs["timeout"] == 0.25
@@ -177,3 +179,158 @@ def test_cleanup_deadline_preserves_work_for_next_pass(tmp_path, monkeypatch, ex
     tx = session.begin_transaction.return_value.__enter__.return_value
     tx.run.return_value.single.return_value = {"id": "old"}
     assert InventoryCleanup(store, path).step(deadline=2)
+
+
+def _transient_conflict_tx():
+    from neo4j.exceptions import Neo4jError
+
+    conflict = MagicMock()
+    conflict.__enter__.return_value.run.side_effect = Neo4jError._hydrate_neo4j(
+        code="Neo.TransientError.Transaction.DeadlockDetected", message="write conflict")
+    return conflict
+
+
+def _cleanup_path(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "artifacts.sqlite"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("CREATE TABLE graph_inventory_generations (id TEXT,state TEXT)")
+    return path
+
+
+def test_transient_failure_after_three_attempts_is_retried_next_pass(tmp_path, monkeypatch):
+    from shyhurricane.graph import inventory_cleanup
+
+    monkeypatch.setattr(inventory_cleanup.time, "monotonic", lambda: 0)
+    store = MagicMock()
+    session = store.connect.return_value.session.return_value.__enter__.return_value
+    session.run.side_effect = [MagicMock(), [{"id": "old"}], MagicMock(), [{"id": "old"}]]
+    good_tx = MagicMock()
+    good_tx.__enter__.return_value.run.return_value.single.return_value = None
+    session.begin_transaction.side_effect = [
+        _transient_conflict_tx(), _transient_conflict_tx(), _transient_conflict_tx(), good_tx]
+
+    cleanup = InventoryCleanup(store, _cleanup_path(tmp_path))
+    assert not cleanup.step(deadline=2)
+    assert session.begin_transaction.call_count == 3
+    assert cleanup.candidate_after == ""
+    # The next pass retries the same candidate instead of skipping past it.
+    assert not cleanup.step(deadline=2)
+    assert session.begin_transaction.call_count == 4
+    assert cleanup.candidate_after == ""
+
+
+def test_successful_first_candidate_advances_cursor(tmp_path, monkeypatch):
+    from shyhurricane.graph import inventory_cleanup
+
+    monkeypatch.setattr(inventory_cleanup.time, "monotonic", lambda: 0)
+    store = MagicMock()
+    session = store.connect.return_value.session.return_value.__enter__.return_value
+    candidates = [{"id": str(index).zfill(3)} for index in range(100)]
+    session.run.side_effect = [MagicMock(), candidates, MagicMock()]
+    tx = session.begin_transaction.return_value.__enter__.return_value
+    tx.run.return_value.single.side_effect = [{"id": "000"}] + [{"count": 0}] * 7
+    cleanup = InventoryCleanup(store, _cleanup_path(tmp_path))
+    assert cleanup.step(deadline=2)
+    assert cleanup.candidate_after == "000"
+    assert session.begin_transaction.call_count == 8
+
+
+def test_single_successful_candidate_advances_cursor_to_last_candidate(tmp_path, monkeypatch):
+    from shyhurricane.graph import inventory_cleanup
+
+    monkeypatch.setattr(inventory_cleanup.time, "monotonic", lambda: 0)
+    store = MagicMock()
+    session = store.connect.return_value.session.return_value.__enter__.return_value
+    session.run.side_effect = [MagicMock(), [{"id": "only"}], MagicMock()]
+    tx = session.begin_transaction.return_value.__enter__.return_value
+    tx.run.return_value.single.side_effect = [{"id": "only"}] + [{"count": 0}] * 7
+    cleanup = InventoryCleanup(store, _cleanup_path(tmp_path))
+    assert cleanup.step(deadline=2)
+    assert cleanup.candidate_after == "only"
+
+
+def test_transient_failure_blocks_cursor_even_when_later_candidate_succeeds(tmp_path, monkeypatch):
+    from shyhurricane.graph import inventory_cleanup
+
+    monkeypatch.setattr(inventory_cleanup.time, "monotonic", lambda: 0)
+    store = MagicMock()
+    session = store.connect.return_value.session.return_value.__enter__.return_value
+    session.run.side_effect = [MagicMock(), [{"id": "000"}, {"id": "001"}], MagicMock()]
+    good_tx = MagicMock()
+    good_tx.__enter__.return_value.run.return_value.single.side_effect = [
+        {"id": "001"}] + [{"count": 0}] * 7
+    session.begin_transaction.side_effect = [
+        _transient_conflict_tx(), _transient_conflict_tx(), _transient_conflict_tx()] + [good_tx] * 8
+    cleanup = InventoryCleanup(store, _cleanup_path(tmp_path))
+    assert cleanup.step(deadline=2)
+    # "001" was cleaned, but "000" failed all three attempts and must be
+    # retried first on the next pass, so the cursor stays before it.
+    assert cleanup.candidate_after == ""
+    assert session.begin_transaction.call_count == 11
+
+
+def test_deletion_loop_deadline_leaves_candidate_cursor_unchanged(tmp_path, monkeypatch):
+    from shyhurricane.graph import inventory_cleanup
+
+    calls = 0
+
+    def monotonic():
+        nonlocal calls
+        calls += 1
+        # Calls 1-6 cover the guard, deadline setup, pin/candidate queries,
+        # and the successful marking transaction; the deletion loop's first
+        # deadline check (call 7) then expires the budget.
+        return 0 if calls <= 6 else 3
+
+    monkeypatch.setattr(inventory_cleanup.time, "monotonic", monotonic)
+    store = MagicMock()
+    session = store.connect.return_value.session.return_value.__enter__.return_value
+    session.run.side_effect = [MagicMock(), [{"id": "old"}]]
+    tx = session.begin_transaction.return_value.__enter__.return_value
+    tx.run.return_value.single.return_value = {"id": "old"}
+    cleanup = InventoryCleanup(store, _cleanup_path(tmp_path))
+    cleanup.candidate_after = "prior"
+    assert cleanup.step(deadline=2)
+    # Marking succeeded, but the deadline stopped the deletion loop before
+    # the generation was cleaned, so the cursor must not advance past it.
+    assert cleanup.candidate_after == "prior"
+    assert session.begin_transaction.call_count == 1
+
+
+def test_deletion_loop_deleted_records_leaves_candidate_cursor_unchanged(tmp_path, monkeypatch):
+    from shyhurricane.graph import inventory_cleanup
+
+    monkeypatch.setattr(inventory_cleanup.time, "monotonic", lambda: 0)
+    store = MagicMock()
+    session = store.connect.return_value.session.return_value.__enter__.return_value
+    session.run.side_effect = [MagicMock(), [{"id": "old"}]]
+    tx = session.begin_transaction.return_value.__enter__.return_value
+    tx.run.return_value.single.side_effect = [{"id": "old"}, {"count": 1}]
+    cleanup = InventoryCleanup(store, _cleanup_path(tmp_path))
+    cleanup.candidate_after = "prior"
+    assert cleanup.step(deadline=2)
+    # Deleted records return early before the generation is marked cleaned,
+    # so the cursor must not advance past the in-progress generation.
+    assert cleanup.candidate_after == "prior"
+    assert session.begin_transaction.call_count == 2
+    assert tx.commit.call_count == 2
+
+
+def test_completed_cleanup_advances_candidate_cursor(tmp_path, monkeypatch):
+    from shyhurricane.graph import inventory_cleanup
+
+    monkeypatch.setattr(inventory_cleanup.time, "monotonic", lambda: 0)
+    store = MagicMock()
+    session = store.connect.return_value.session.return_value.__enter__.return_value
+    session.run.side_effect = [MagicMock(), [{"id": "only"}], MagicMock()]
+    tx = session.begin_transaction.return_value.__enter__.return_value
+    tx.run.return_value.single.side_effect = [{"id": "only"}] + [{"count": 0}] * 7
+    cleanup = InventoryCleanup(store, _cleanup_path(tmp_path))
+    cleanup.candidate_after = "prior"
+    assert cleanup.step(deadline=2)
+    # Every deletion batch was empty and the generation reached cleaned, so
+    # the cursor now advances past it.
+    assert cleanup.candidate_after == "only"
+    assert session.begin_transaction.call_count == 8

@@ -176,3 +176,9 @@ db/
 src/docker/unix_command/graph-analysis/node_modules/
 src/docker/unix_command/graph-analysis/coverage/
 shyhurricane.graph.db/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

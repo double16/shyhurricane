@@ -41,6 +41,8 @@ from shyhurricane.mcp_server import (
 )
 from shyhurricane.mcp_server.progress import progress_scope, report_progress
 from shyhurricane.mcp_server.tools.find_indexed_metadata import find_netloc_all as find_netloc
+from shyhurricane.mcp_server.tools.http_url import require_http_url
+from shyhurricane.mcp_server.tools.open_world import require_open_world
 from shyhurricane.predicate_search import candidate_filters, load_candidates, select_candidates
 from shyhurricane.qdrant_reads import retrieve_records, scroll_records, to_document
 from shyhurricane.rate_limit import RateLimitRequestsPerSecondField, get_rate_limit_requests_per_second
@@ -145,11 +147,19 @@ async def _find_web_resources_by_url(ctx: Context, query: str, limit: int = 100)
 
 
 async def _find_web_resources_by_netloc(ctx: Context, query: str, limit: int = 100) -> Optional[List[HttpResource]]:
-    hostname, port = query_to_netloc(query)
-    if hostname is None or port is None or not filter_hosts_and_addresses([hostname]):
+    try:
+        target = parse_target_info(query)
+    except ValueError:
+        return None
+    if not target.netloc or target.port is None or not filter_hosts_and_addresses([target.host]):
         return None
     server_ctx = await get_server_context()
-    filters = _direct_scope("meta.netloc", qm.MatchValue(value=query))
+    if target.netloc.startswith("["):
+        # Records indexed before IPv6 netlocs were bracketed store the bare form.
+        match = qm.MatchAny(any=[target.netloc, f"{target.host}:{target.port}"])
+    else:
+        match = qm.MatchValue(value=target.netloc)
+    filters = _direct_scope("meta.netloc", match)
     return await _direct_resources(server_ctx, [(filters, lambda meta: True)], limit)
 
 
@@ -172,10 +182,10 @@ async def _find_recommended_urls(ctx: Context) -> Optional[List[str]]:
     results = []
     for netloc in net_locs:
         hostname, port = query_to_netloc(netloc)
-        if port % 1000 == 443:
-            results.append(f"https://{hostname}:{port}")
-        elif not port:
+        if not port:
             results.append(f"http://{hostname}")
+        elif port % 1000 == 443:
+            results.append(f"https://{hostname}:{port}")
         else:
             results.append(f"http://{hostname}:{port}")
 
@@ -258,8 +268,17 @@ class SearchPreparation:
 
 async def _determine_targets(ctx: Context, search: SearchPreparation, target_query: str):
     await report_progress(ctx, "Determining target(s)")
-    result = await search.server_ctx.website_context_pipeline.run_async({"builder": {"query": target_query}})
-    reply = result.get("llm", {}).get("replies", [""])[0]
+    try:
+        result = await search.server_ctx.website_context_pipeline.run_async({"builder": {"query": target_query}})
+        reply = result.get("llm", {}).get("replies", [""])[0]
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.warning(
+            "Website context pipeline failed (%s); falling back to explicit targets in query", error
+        )
+        search.targets.extend(filter_targets_query(target_query))
+        return
     if reply:
         try:
             data = json.loads(reply)
@@ -902,9 +921,9 @@ async def spider_website(
                            request_headers=request_headers,
                            rate_limit_requests_per_second=rate_limit_requests_per_second)
     server_ctx = await get_server_context()
-    assert server_ctx.open_world
+    require_open_world(server_ctx)
 
-    url = url.strip()
+    url = require_http_url(url)
     if await is_spider_time_recent(server_ctx, url):
         logger.info(f"{url} has been recently spidered, returning saved results")
         resources = (await find_web_resources(ctx, url, 1001)).resources

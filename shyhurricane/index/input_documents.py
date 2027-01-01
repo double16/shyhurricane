@@ -236,57 +236,70 @@ class KatanaDocument:
 
         results = []
         for entry in input_json:
+            if not isinstance(entry, dict):
+                logger.warning(f"Skipping non-object katana entry: {entry!r}")
+                continue
             if "request" not in entry:
                 logger.warning("Missing request")
-                return self._empty_response
+                continue
             if "response" not in entry:
                 logger.warning("Missing response")
-                return self._empty_response
+                continue
+            if not isinstance(entry["request"], dict) or not isinstance(entry["response"], dict):
+                logger.warning("Skipping katana entry with non-object request or response")
+                continue
             if "status_code" not in entry["response"]:
                 logger.info("No status_code, usually indicates out of scope")
-                return self._empty_response
+                continue
             if "endpoint" not in entry["request"]:
                 logger.info("No endpoint")
-                return self._empty_response
+                continue
 
             url = entry["request"]["endpoint"]
             try:
                 urlparse_ext(url)
             except Exception:
                 logger.warning(f"Malformed URL: {url}")
-                return self._empty_response
+                continue
+            if "timestamp" not in entry:
+                logger.warning("Missing timestamp")
+                continue
 
-            timestamp = entry["timestamp"]  # 2025-06-28T22:52:07.882000
-            request_body: Optional[str] = entry.get("request", {}).get("body", None)
-            response_body: Optional[str] = entry.get("response", {}).get("body", None)
-            status_code = entry["response"].get("status_code", 200)
-            http_method = entry["request"].get("method", "").upper()
-            request_headers = self._title_case_header(entry["request"].get("headers", {}))
-            request_headers.pop("raw", None)
-            request_headers.pop("Raw", None)
-            response_headers = self._title_case_header(entry["response"].get("headers", {}))
-            response_headers.pop("raw", None)
-            response_headers.pop("Raw", None)
-            response_rtt: Optional[float] = entry.get("response", {}).get("rtt", None)
-            technologies = entry["response"].get("technologies", [])
-            if not isinstance(technologies, list):
-                technologies = [str(technologies)]
-            forms = entry.get("response", {}).get("forms", None)
+            try:
+                timestamp = entry["timestamp"]  # 2025-06-28T22:52:07.882000
+                request_body: Optional[str] = entry.get("request", {}).get("body", None)
+                response_body: Optional[str] = entry.get("response", {}).get("body", None)
+                status_code = entry["response"].get("status_code", 200)
+                http_method = entry["request"].get("method", "").upper()
+                request_headers = self._title_case_header(entry["request"].get("headers", {}))
+                request_headers.pop("raw", None)
+                request_headers.pop("Raw", None)
+                response_headers = self._title_case_header(entry["response"].get("headers", {}))
+                response_headers.pop("raw", None)
+                response_headers.pop("Raw", None)
+                response_rtt: Optional[float] = entry.get("response", {}).get("rtt", None)
+                technologies = entry["response"].get("technologies", [])
+                if not isinstance(technologies, list):
+                    technologies = [str(technologies)]
+                forms = entry.get("response", {}).get("forms", None)
 
-            results.append(IngestableRequestResponse(
-                url=url,
-                timestamp=timestamp,
-                method=http_method,
-                request_headers=request_headers,
-                request_body=request_body,
-                response_code=status_code,
-                response_headers=response_headers,
-                response_body=response_body,
-                response_rtt=response_rtt,
-                technologies=technologies,
-                forms=forms,
-                capture_provenance=entry.get("capture_provenance"),
-            ))
+                results.append(IngestableRequestResponse(
+                    url=url,
+                    timestamp=timestamp,
+                    method=http_method,
+                    request_headers=request_headers,
+                    request_body=request_body,
+                    response_code=status_code,
+                    response_headers=response_headers,
+                    response_body=response_body,
+                    response_rtt=response_rtt,
+                    technologies=technologies,
+                    forms=forms,
+                    capture_provenance=entry.get("capture_provenance"),
+                ))
+            except Exception as exc:
+                logger.warning(f"Skipping malformed katana entry for {url}: {type(exc).__name__}")
+                continue
         return {"request_responses": results}
 
     def _title_case_header(self, katana_headers: Dict[str, str]) -> Dict[str, str]:

@@ -165,6 +165,18 @@ def test_normalized_capture_context_preserves_cdn_scope_and_evidence(event):
         ("https://example.com/a", "https://example.com/abc", True),
         ("https://example.com/a", "http://example.com/a", False),
         ("[::1]:8080", "http://[::1]:8080/a", True),
+        ("127.0.0.1", "http://127.0.0.1/", True),
+        ("127.0.0.1", "http://127.0.0.1:8443/", True),
+        ("127.0.0.1", "http://x.127.0.0.1/", False),
+        ("127.0.0.1", "http://127.0.0.2/", False),
+        ("127.0.0.1:8443", "http://127.0.0.1:8443/", True),
+        ("127.0.0.1:8443", "http://127.0.0.1/", False),
+        ("http://127.0.0.1/", "http://x.127.0.0.1/", False),
+        ("[::1]", "http://[::1]/", True),
+        ("[::1]", "http://[::1]:8443/", True),
+        ("[::1]", "http://[0:0:0:0:0:0:0:1]/", True),
+        ("[::1]", "http://[::2]/", False),
+        ("[::1]", "https://example.com/", False),
     ],
 )
 def test_scope_boundaries(scope, url, expected):

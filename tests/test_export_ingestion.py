@@ -391,7 +391,10 @@ def test_findings_accepted_by_existing_ingest_cli(tmp_path, monkeypatch):
     records = [{"target": "[::1]:8443", "title": "Issue", "markdown": "Evidence"}]
     monkeypatch.setattr(ingest.sys, "stdin", io.StringIO("\n".join(json.dumps(r) for r in records)))
     post = MagicMock()
+    get = MagicMock()
+    get.return_value.raise_for_status = MagicMock()
     monkeypatch.setattr(ingest.requests, "post", post)
+    monkeypatch.setattr(ingest.requests, "get", get)
     assert ingest.main(["--mcp-url", "http://localhost:8000", "--katana"]) == 0
     assert post.call_args.args[0] == "http://localhost:8000/findings"
     assert json.loads(post.call_args.kwargs["data"]) == records[0]
@@ -674,3 +677,49 @@ def test_recovery_preserves_structured_finding_metadata(run_export):
     code, output, _, _ = run_export({"finding": [p]})
     assert code == 0
     assert lines(output / "findings.jsonl")[0]["metadata"] == metadata
+
+
+def test_finding_duplicate_id_is_skipped_and_first_retained(tmp_path):
+    report = {"source_records": {}, "skipped_records": 0, "duplicates": 0}
+    exporter = ex.Exporter(tmp_path, report)
+    try:
+        exporter.finding("dup", {"content": "# First"}, {"host": "example.com", "title": "First"})
+        exporter.finding("dup", {"content": "# Second"}, {"host": "example.com", "title": "Second"})
+        rows = exporter.db.execute("SELECT id, record FROM findings ORDER BY id").fetchall()
+    finally:
+        exporter.db.close()
+    assert len(rows) == 1
+    assert json.loads(rows[0][1]) == {"target": "example.com", "title": "First", "markdown": "# First"}
+    assert report["duplicates"] == 1
+    assert report["source_records"] == {"finding": 1}
+
+
+def test_finding_distinct_ids_both_inserted(tmp_path):
+    report = {"source_records": {}, "skipped_records": 0, "duplicates": 0}
+    exporter = ex.Exporter(tmp_path, report)
+    try:
+        exporter.finding("first", {"content": "# First"}, {"host": "example.com", "title": "First"})
+        exporter.finding("second", {"content": "# Second"}, {"host": "example.com", "title": "Second"})
+        rows = exporter.db.execute("SELECT id FROM findings ORDER BY id").fetchall()
+    finally:
+        exporter.db.close()
+    assert [row[0] for row in rows] == ["first", "second"]
+    assert report["duplicates"] == 0
+    assert report["source_records"] == {"finding": 2}
+
+
+def test_duplicate_finding_point_in_scroll_still_publishes(run_export):
+    first = SimpleNamespace(
+        id="dup", payload={"content": "# First", "meta": {"host": "example.com", "title": "First", "timestamp": "then"}}
+    )
+    second = SimpleNamespace(
+        id="dup",
+        payload={"content": "# Second", "meta": {"host": "example.com", "title": "Second", "timestamp": "later"}},
+    )
+    code, output, report, _ = run_export({"finding": [first, second]})
+    assert code == 0
+    assert lines(output / "findings.jsonl") == [{"target": "example.com", "title": "First", "markdown": "# First"}]
+    assert report["duplicates"] == 1
+    assert report["skipped_records"] == 0
+    assert report["source_records"]["finding"] == 1
+    assert report["finding_provenance"] == [{"id": "dup", "point_id": "dup", "timestamp": "then"}]

@@ -77,6 +77,8 @@ async def fetch_web_resource_content(
     output_start_position=contents.offset + len(contents.text). Offsets count Unicode characters.
     This tool uses offsets rather than saved-page tokens.
     """
+    if not isinstance(url, str) or not url:
+        return None
     await log_tool_history(ctx, "fetch_web_resource_content", url=url,
                            output_start_position=output_start_position, output_length_limit=output_length_limit)
     server_ctx = await get_server_context()
@@ -86,8 +88,11 @@ async def fetch_web_resource_content(
     logger.info("Fetching web resource %s", url)
     try_http_url = False
     if url.startswith("web://"):
-        doc_type, doc_id = url.replace("web://", "").split("/", maxsplit=1)
-        if "://" in doc_id:
+        parts = url.removeprefix("web://").split("/", maxsplit=1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return None
+        doc_type, doc_id = parts
+        if doc_id.startswith(("http://", "https://")):
             url = doc_id
             try_http_url = True
         else:

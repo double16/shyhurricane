@@ -32,6 +32,7 @@ from shyhurricane.generator_config import GeneratorConfig
 from shyhurricane.index.input_documents import HarDocument, HttpRawDocument, IngestableRequestResponse, KatanaDocument
 from shyhurricane.index.write_diagnostics import write_document
 from shyhurricane.search_metadata import derive_search_metadata
+from shyhurricane.target_info import _authority_host
 from shyhurricane.utils import (
     BeautifulSoupExtractor,
     batch_iterable,
@@ -190,7 +191,7 @@ class RequestResponseToDocument:
             url_parsed = urlparse_ext(url)
             host = url_parsed.hostname.lower()
             port = url_parsed.port
-            netloc = f"{host}:{port}"
+            netloc = f"{_authority_host(host)}:{port}"
             domain = extract_domain(host)
         except Exception:
             logger.warning(f"Malformed URL: {url}")

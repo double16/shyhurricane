@@ -11,6 +11,13 @@ from lxml import etree
 from shyhurricane.http_burp_xml import _http_text, _parse_item
 from shyhurricane.utils import parse_to_iso8601, urlparse_ext
 
+MAX_MARKDOWN_TEXT_LENGTH = 1024
+
+
+def _clip_markdown_text(value):
+    """Truncate a markdown contribution to the evidence bound, mid-word if needed."""
+    return value[:MAX_MARKDOWN_TEXT_LENGTH]
+
 
 def issue_records(issue, timestamp):
     """Return extension-compatible findings followed by complete HTTP exchanges."""
@@ -19,6 +26,9 @@ def issue_records(issue, timestamp):
 
     def text(name):
         return (issue.findtext(name) or "").strip()
+
+    def markdown_text(name):
+        return _clip_markdown_text(text(name))
 
     name, host = text("name"), text("host")
     target = urljoin(host.rstrip("/") + "/", text("path"))
@@ -46,9 +56,9 @@ def issue_records(issue, timestamp):
     )})
     if cwes:
         metadata["cwe_ids"] = [value.upper() for value in cwes]
-    markdown = (f"# {title}\n\n**Summary**\nSeverity: {text('severity')}\n"
-                f"Confidence: {text('confidence')}\nURL: `{target}`\n\n"
-                f"{text('issueBackground')}\n{text('issueDetail')}\n\n**Reproduction Steps**\n")
+    markdown = (f"# {_clip_markdown_text(title)}\n\n**Summary**\nSeverity: {markdown_text('severity')}\n"
+                f"Confidence: {markdown_text('confidence')}\nURL: `{_clip_markdown_text(target)}`\n\n"
+                f"{markdown_text('issueBackground')}\n{markdown_text('issueDetail')}\n\n**Reproduction Steps**\n")
     requests, exchanges = [], []
     for pair in issue.findall("requestresponse"):
         decoded = {}
@@ -72,12 +82,13 @@ def issue_records(issue, timestamp):
                 continue
             requests.append((url, first[0]))
             body = re.split(r"\r?\n\r?\n", request, maxsplit=1)
-            markdown += f"{first[0]} {url}\n" + (body[1][:1024] if len(body) > 1 else "") + "\n\n"
+            markdown += _clip_markdown_text(f"{first[0]} {url}") + "\n" + (
+                _clip_markdown_text(body[1]) if len(body) > 1 else "") + "\n\n"
             response = decoded.get("response", "")
             if response:
                 body = re.split(r"\r?\n\r?\n", response, maxsplit=1)
-                markdown += response.splitlines()[0].partition(" ")[2] + "\n"
-                markdown += (body[1][:1024] if len(body) > 1 else "") + "\n\n"
+                markdown += _clip_markdown_text(response.splitlines()[0].partition(" ")[2]) + "\n"
+                markdown += (_clip_markdown_text(body[1]) if len(body) > 1 else "") + "\n\n"
                 item = etree.Element("item")
                 for tag, value in (("url", url), ("time", timestamp), *decoded.items()):
                     element = etree.SubElement(item, tag)
@@ -90,11 +101,12 @@ def issue_records(issue, timestamp):
                     exchanges.append(_parse_item(item))
                 except (ValueError, KeyError, TypeError) as error:
                     print(f"[✘] Skipping issue exchange: {error}", file=sys.stderr)
-    markdown += f"\n**Solution**\n{text('remediationDetail')}\n{text('remediationBackground')}\n"
+    markdown += (f"\n**Solution**\n{markdown_text('remediationDetail')}\n"
+                 f"{markdown_text('remediationBackground')}\n")
     for tag in ("location", "references", "vulnerabilityClassifications", "issueDetailItems",
                 "collaboratorEvent", "infiltratorEvent", "staticAnalysis", "dynamicAnalysis", "prototypePollution"):
         for node in issue.findall(tag):
-            markdown += f"\n**{tag}**\n" + "\n".join(node.itertext()) + "\n"
+            markdown += f"\n**{tag}**\n" + _clip_markdown_text("\n".join(node.itertext())) + "\n"
     for url, method in requests or [(target, None)]:
         yield "finding", {"target": url, "title": title, "markdown": markdown,
                           "metadata": {**metadata, **({"affected_method": method.upper()} if method else {})}}

@@ -1,7 +1,12 @@
 """Explicit chain prerequisites; navigation and protection gaps remain hypotheses."""
 
-from shyhurricane.graph.model import identity
+import ipaddress
+from functools import lru_cache
+from urllib.parse import urlsplit
+
+from shyhurricane.graph.model import identity, web_url
 from shyhurricane.investigation.ranking import score, ui_origins
+from shyhurricane.target_info import parse_target_info
 
 RULES = {
     "shared_flow": {"hypothesis": False, "requires": "both anchored operations on one flow witness"},
@@ -10,6 +15,111 @@ RULES = {
     "protection_gap": {"hypothesis": True, "requires": "configuration category and compatible sink on same page"},
     "navigation": {"hypothesis": True, "requires": "authentication/access-control categories and journey witness"},
 }
+
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+@lru_cache(maxsize=1024)
+def _normalized_url(value):
+    return web_url(value)
+
+
+def _is_ipv6(value):
+    try:
+        return isinstance(ipaddress.ip_address(value), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _explicit_port_text(target):
+    """Return the raw explicit port text, or None when the target omits a port.
+
+    Bracketed IPv6 uses ``[...]`` followed by ``:port``; a bare IPv6 final
+    decimal group is a port only when the prefix before it is itself a valid
+    IPv6 address, mirroring parse_target_info's legacy port-split convention.
+    A non-decimal final group (such as a hex letter group) is part of a
+    valid IPv6 address, not a port. Any other trailing ``:port`` on a host
+    or IPv4 address is explicit.
+    """
+    if target.startswith("["):
+        closing = target.find("]")
+        if closing != -1 and closing + 1 < len(target) and target[closing + 1] == ":":
+            return target[closing + 2:]
+        return None
+    if ":" not in target:
+        return None
+    host_part, _, port_part = target.rpartition(":")
+    if _is_ipv6(target) and (not port_part.isdigit() or not _is_ipv6(host_part)):
+        return None
+    return port_part
+
+
+@lru_cache(maxsize=1024)
+def _affected_scope(target):
+    """Classify an affected target as a full URL or a host with an optional explicit port."""
+    try:
+        info = parse_target_info(target)
+    except ValueError:
+        return None
+    if "://" in target:
+        normalized = _normalized_url(target)
+        return ("url", normalized) if normalized is not None else None
+    if not info.host:
+        return None
+    raw_port = _explicit_port_text(target)
+    if raw_port is not None:
+        try:
+            port = int(raw_port)
+        except ValueError:
+            return None
+        if not 1 <= port <= 65535 or info.port != port:
+            return None
+        return ("host", info.host.lower(), port)
+    return ("host", info.host.lower(), info.port)
+
+
+@lru_cache(maxsize=1024)
+def _node_authority(url):
+    """Return (lowercase host, effective port) for a node URL, or None if it is not a web URL."""
+    normalized = _normalized_url(url)
+    if normalized is None:
+        return None
+    parsed = urlsplit(normalized)
+    if not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return (parsed.hostname.lower(), port if port is not None else _DEFAULT_PORTS.get(parsed.scheme.lower()))
+
+
+def url_matches_affected(node_url, affected_urls):
+    """Match a full node URL against raw finding targets.
+
+    Full-URL targets match only the same normalized URL (scheme, host, port,
+    and path). Host targets match any URL on that host; a host:port target
+    matches only URLs whose effective port (explicit or scheme default)
+    equals the target port.
+    """
+    if not isinstance(node_url, str) or not node_url:
+        return False
+    for target in affected_urls or []:
+        if node_url == target:
+            return True
+        if not isinstance(target, str) or not target:
+            continue
+        scope = _affected_scope(target)
+        if scope is None:
+            continue
+        if scope[0] == "url":
+            if _normalized_url(node_url) == scope[1]:
+                return True
+            continue
+        authority = _node_authority(node_url)
+        if authority is not None and authority[0] == scope[1] and (scope[2] is None or authority[1] == scope[2]):
+            return True
+    return False
 
 
 def pair_candidate(left, right, rule, witnesses, *, hotspot=False):
@@ -112,7 +222,7 @@ def derive(left, neighbors, *, include_hotspots=True):
                     for step in response["steps"]
                     if step["kind"] == "RESPONSE_FROM"
                     and any(
-                        node.get("id") == step["target"] and node.get("url") in other["affected_urls"]
+                        node.get("id") == step["target"] and url_matches_affected(node.get("url"), other["affected_urls"])
                         for node in response["nodes"]
                     )
                 }
@@ -159,8 +269,8 @@ def derive(left, neighbors, *, include_hotspots=True):
                 for item in (left, right)
                 for w in item["witnesses"]
                 if w.get("relation") == "journey"
-                and any(node.get("url") in left["affected_urls"] for node in w["nodes"])
-                and any(node.get("url") in right["affected_urls"] for node in w["nodes"])
+                and any(url_matches_affected(node.get("url"), left["affected_urls"]) for node in w["nodes"])
+                and any(url_matches_affected(node.get("url"), right["affected_urls"]) for node in w["nodes"])
             ]
             if journeys:
                 candidate = pair_candidate(left, right, "navigation", journeys)

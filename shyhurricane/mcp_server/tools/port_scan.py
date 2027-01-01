@@ -6,6 +6,7 @@ from multiprocessing import Queue
 from typing import Annotated, List, Optional, Union
 
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
@@ -16,6 +17,7 @@ from shyhurricane.mcp_server import (
     log_tool_history,
     mcp_instance,
 )
+from shyhurricane.mcp_server.tools.open_world import require_open_world
 from shyhurricane.result_pages import Pagination, paged_results, save_text
 from shyhurricane.task_queue import PortScanQueueItem
 from shyhurricane.task_queue.port_scan_worker import get_stored_port_scan_results
@@ -66,6 +68,40 @@ class PortScanToolResult(BaseModel):
     ip_subnets: Optional[List[str]] = Field(description="The IP subnets that were scanned")
     ports: List[str] = Field(description="The ports that were scanned")
     nmap_xml: Optional[str] = Field(description="The port scan results formatted as nmap XML")
+
+
+def _coerce_ports(ports) -> List[int]:
+    """Normalize ``ports`` to a list of individual ports in 1-65535.
+
+    Accepts the forms ``coerce_to_list`` historically accepted: lists,
+    comma-separated strings, JSON array strings, and single values.
+    String entries are parsed as integers; range syntax (``"80-90"``)
+    belongs in ``port_range_low``/``port_range_high``, not here.
+    """
+    # A numeric zero is falsy and would otherwise be coerced to no ports.
+    if isinstance(ports, (int, float)) and not isinstance(ports, bool) and ports == 0:
+        raise ToolError("Invalid port 0: ports must be between 1 and 65535")
+    try:
+        coerced = coerce_to_list(ports, int)
+    except (TypeError, ValueError) as error:
+        raise ToolError(f"Invalid ports {ports!r}: ports must be integers between 1 and 65535") from error
+    validated = []
+    for entry in coerced:
+        if isinstance(entry, bool) or not isinstance(entry, (int, str)):
+            raise ToolError(f"Invalid port {entry!r}: ports must be integers between 1 and 65535")
+        try:
+            port = int(entry)
+        except ValueError as error:
+            raise ToolError(f"Invalid port {entry!r}: ports must be integers between 1 and 65535") from error
+        if not 1 <= port <= 65535:
+            raise ToolError(f"Invalid port {port}: ports must be between 1 and 65535")
+        validated.append(port)
+    return validated
+
+
+def _validate_port_range_bound(name: str, value) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        raise ToolError(f"{name} must be an integer between 1 and 65535")
 
 
 @mcp_instance.tool(
@@ -140,7 +176,15 @@ async def port_scan(
     hostnames = coerce_to_list(hostnames)
     ip_addresses = coerce_to_list(ip_addresses)
     ip_subnets = coerce_to_list(ip_subnets)
-    ports = coerce_to_list(ports, int)
+    ports = _coerce_ports(ports)
+    if port_range_low is not None:
+        _validate_port_range_bound("port_range_low", port_range_low)
+    if port_range_high is not None:
+        _validate_port_range_bound("port_range_high", port_range_high)
+    if port_range_low is not None and port_range_high is not None and port_range_low > port_range_high:
+        raise ToolError(
+            f"port_range_low ({port_range_low}) must not be greater than port_range_high ({port_range_high})"
+        )
     additional_hosts = coerce_to_dict(additional_hosts)
 
     # LLMs set retry without considering the stated reason for retry
@@ -151,7 +195,7 @@ async def port_scan(
                            additional_hosts=additional_hosts, timeout_seconds=timeout_seconds, retry=retry)
 
     server_ctx = await get_server_context()
-    assert server_ctx.open_world
+    require_open_world(server_ctx)
     context_id = ctx.request_context.lifespan_context.app_context_id
 
     port_scan_queue: Queue = server_ctx.task_queue
@@ -161,10 +205,10 @@ async def port_scan(
     ip_addresses = filter_hosts_and_addresses(ip_addresses)
     ip_subnets = filter_ip_networks(ip_subnets)
 
-    ports_list = list(map(str, ports or []))
-    if port_range_low or port_range_high:
-        low_port = max(1, min(port_range_low or 1, port_range_high or 65535))
-        high_port = min(65535, max(port_range_low or 1, port_range_high or 65535))
+    ports_list = list(map(str, ports))
+    if port_range_low is not None or port_range_high is not None:
+        low_port = 1 if port_range_low is None else port_range_low
+        high_port = 65535 if port_range_high is None else port_range_high
         ports_list.append(f"{low_port}-{high_port}")
     port_scan_queue_item = PortScanQueueItem(
         context_id=context_id,

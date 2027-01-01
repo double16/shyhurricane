@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 from haystack import Document, component
+from haystack.components.embedders import OpenAIDocumentEmbedder, OpenAITextEmbedder
 from haystack.components.generators.chat import OpenAIChatGenerator
 from haystack.core.component import Component
 from haystack.dataclasses import ChatMessage, StreamingCallbackT
@@ -153,6 +154,11 @@ class GeneratorConfig(BaseModel):
 
     @staticmethod
     def from_env():
+        raw_temperature = os.environ.get("TEMPERATURE", str(TEMPERATURE_DEFAULT))
+        try:
+            temperature = float(raw_temperature)
+        except ValueError as error:
+            raise ValueError(f"TEMPERATURE must be a number, got {raw_temperature!r}") from error
         generator_config = GeneratorConfig(
             ollama_host=os.environ.get("OLLAMA_HOST", None),
             ollama_model=os.environ.get("OLLAMA_MODEL", None),
@@ -162,7 +168,7 @@ class GeneratorConfig(BaseModel):
             litellm_api_base=os.environ.get("LITELLM_API_BASE", None),
             litellm_api_key=os.environ.get("LITELLM_API_KEY", None),
             bedrock_model=os.environ.get("BEDROCK_MODEL", None),
-            temperature=float(os.environ.get("TEMPERATURE", str(TEMPERATURE_DEFAULT))),
+            temperature=temperature,
         )
         return generator_config
 
@@ -398,7 +404,11 @@ class GeneratorConfig(BaseModel):
     def create_document_embedder(self, model_config: ModelConfig):
         model_path = self._embedder_model_name_to_path(model_config.model_name)
         if self.openai_model:
-            logger.info("Using OpenAI document embedder with model %s", model_path)
+            logger.info("Using OpenAI document embedder with model %s", self.openai_model)
+            return OpenAIDocumentEmbedder(
+                model=self.openai_model,
+                progress_bar=False,
+            )
         elif self.gemini_model:
             logger.info("Using Google Gemini document embedder with model %s", model_path)
             return GoogleGenAIDocumentEmbedder(
@@ -436,7 +446,10 @@ class GeneratorConfig(BaseModel):
     def create_text_embedder(self, model_config: ModelConfig):
         model_path = self._embedder_model_name_to_path(model_config.model_name)
         if self.openai_model:
-            logger.info("Using OpenAI text embedder with model %s", model_path)
+            logger.info("Using OpenAI text embedder with model %s", self.openai_model)
+            return OpenAITextEmbedder(
+                model=self.openai_model,
+            )
         elif self.gemini_model:
             logger.info("Using Google Gemini text embedder with model %s", model_path)
             return GoogleGenAITextEmbedder(

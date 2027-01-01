@@ -314,6 +314,26 @@ def test_generator_config_from_env_args_defaults_check_and_describe(monkeypatch)
                            ollama_host="ollama:11434").describe() == "Ollama llama at ollama:11434"
 
 
+@pytest.mark.parametrize("raw", ["0.7", "0", "2.5"])
+def test_generator_config_from_env_parses_temperature(monkeypatch, raw):
+    monkeypatch.setenv("TEMPERATURE", raw)
+    assert GeneratorConfig.from_env().temperature == float(raw)
+
+
+def test_generator_config_from_env_defaults_temperature_when_unset(monkeypatch):
+    monkeypatch.delenv("TEMPERATURE", raising=False)
+    assert GeneratorConfig.from_env().temperature == generator_config.TEMPERATURE_DEFAULT
+
+
+@pytest.mark.parametrize("raw", ["abc", "", "0.7.1"])
+def test_generator_config_from_env_rejects_invalid_temperature(monkeypatch, raw):
+    monkeypatch.setenv("TEMPERATURE", raw)
+    with pytest.raises(ValueError, match=r"TEMPERATURE must be a number") as excinfo:
+        GeneratorConfig.from_env()
+    assert f"got {raw!r}" in str(excinfo.value)
+    assert "could not convert string to float" not in str(excinfo.value)
+
+
 def test_generator_config_supports_litellm(monkeypatch):
     monkeypatch.setenv("LITELLM_MODEL", "openai/gpt-4.1-mini")
     monkeypatch.setenv("LITELLM_API_BASE", "https://litellm.example/v1")
@@ -454,6 +474,75 @@ def test_create_embedders_and_sparse_embedders(monkeypatch):
     assert GeneratorConfig().create_text_embedder(model).kwargs["model"] == "nomic-ai/nomic-embed-text-v1.5"
     assert GeneratorConfig().create_sparse_document_embedder(model).kwargs["threads"] == 4
     assert GeneratorConfig().create_sparse_text_embedder(model).kwargs["threads"] == 4
+
+
+def test_openai_embedders_use_openai_components(monkeypatch):
+    document_embedder = Mock(name="OpenAIDocumentEmbedder")
+    text_embedder = Mock(name="OpenAITextEmbedder")
+    monkeypatch.setattr(generator_config, "OpenAIDocumentEmbedder", document_embedder)
+    monkeypatch.setattr(generator_config, "OpenAITextEmbedder", text_embedder)
+    monkeypatch.setattr(generator_config, "SentenceTransformersDocumentEmbedder", Mock())
+    monkeypatch.setattr(generator_config, "SentenceTransformersTextEmbedder", Mock())
+
+    config = GeneratorConfig(openai_model="text-embedding-3-large")
+    model = ModelConfig("nomic-embed-text", 256)
+
+    assert config.create_document_embedder(model) is document_embedder.return_value
+    assert config.create_text_embedder(model) is text_embedder.return_value
+    document_embedder.assert_called_once_with(model="text-embedding-3-large", progress_bar=False)
+    # OpenAITextEmbedder has no progress_bar parameter in the installed Haystack.
+    text_embedder.assert_called_once_with(model="text-embedding-3-large")
+
+
+def test_openai_embedders_construct_real_components_without_api_key(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    from haystack.components.embedders import OpenAIDocumentEmbedder, OpenAITextEmbedder
+
+    config = GeneratorConfig(openai_model="text-embedding-3-large")
+    model = ModelConfig("nomic-embed-text", 256)
+
+    document_embedder = config.create_document_embedder(model)
+    text_embedder = config.create_text_embedder(model)
+
+    assert isinstance(document_embedder, OpenAIDocumentEmbedder)
+    assert document_embedder.model == "text-embedding-3-large"
+    assert document_embedder.progress_bar is False
+    assert isinstance(text_embedder, OpenAITextEmbedder)
+    assert text_embedder.model == "text-embedding-3-large"
+
+
+def test_embedders_fall_back_to_sentence_transformers_without_openai_model(monkeypatch):
+    openai_document_embedder = Mock(name="OpenAIDocumentEmbedder")
+    openai_text_embedder = Mock(name="OpenAITextEmbedder")
+    local_document_embedder = Mock(name="SentenceTransformersDocumentEmbedder")
+    local_text_embedder = Mock(name="SentenceTransformersTextEmbedder")
+    monkeypatch.setattr(generator_config, "OpenAIDocumentEmbedder", openai_document_embedder)
+    monkeypatch.setattr(generator_config, "OpenAITextEmbedder", openai_text_embedder)
+    monkeypatch.setattr(generator_config, "SentenceTransformersDocumentEmbedder", local_document_embedder)
+    monkeypatch.setattr(generator_config, "SentenceTransformersTextEmbedder", local_text_embedder)
+
+    model = ModelConfig("nomic-embed-text", 256)
+
+    assert GeneratorConfig().create_document_embedder(model) is local_document_embedder.return_value
+    assert GeneratorConfig().create_text_embedder(model) is local_text_embedder.return_value
+    local_document_embedder.assert_called_once_with(
+        model="nomic-ai/nomic-embed-text-v1.5",
+        batch_size=1,
+        normalize_embeddings=True,
+        trust_remote_code=True,
+        progress_bar=False,
+        model_kwargs={"attn_implementation": "eager"},
+    )
+    local_text_embedder.assert_called_once_with(
+        model="nomic-ai/nomic-embed-text-v1.5",
+        batch_size=1,
+        normalize_embeddings=True,
+        trust_remote_code=True,
+        progress_bar=False,
+        model_kwargs={"attn_implementation": "eager"},
+    )
+    openai_document_embedder.assert_not_called()
+    openai_text_embedder.assert_not_called()
 
 
 def test_sparse_embedder_cache_dir_can_be_disabled(monkeypatch):

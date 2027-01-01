@@ -59,6 +59,84 @@ def katana_line(url="https://example.com/admin"):
     }) + "\n"
 
 
+_BLOCKING = object()
+_EOF = object()
+
+
+class ChunkedStdout:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    def fileno(self):
+        return 1
+
+    def readline(self):
+        if not self.chunks:
+            return ""
+        chunk = self.chunks.pop(0)
+        if chunk is _BLOCKING:
+            raise BlockingIOError("no data available")
+        if chunk is _EOF:
+            raise EOFError("end of stream")
+        return chunk
+
+
+class ChunkedProc:
+    def __init__(self, chunks, return_code=0, timeout_on_wait=False):
+        self.stdout = ChunkedStdout(chunks)
+        self._chunk_count = len(chunks)
+        self.return_code = return_code
+        self.timeout_on_wait = timeout_on_wait
+        self.poll_count = 0
+
+    def wait(self, timeout=None):
+        if self.timeout_on_wait:
+            raise worker.subprocess.TimeoutExpired("cmd", timeout)
+        return self.return_code
+
+    def poll(self):
+        self.poll_count += 1
+        if self.poll_count <= self._chunk_count:
+            return None
+        return self.return_code
+
+
+class _RunningProc:
+    def __init__(self, running_polls, return_code=0):
+        self._running_polls = running_polls
+        self.return_code = return_code
+        self.poll_count = 0
+
+    def wait(self, timeout=None):
+        return self.return_code
+
+    def poll(self):
+        self.poll_count += 1
+        return None if self.poll_count <= self._running_polls else self.return_code
+
+
+def _run_with_mitmdump(monkeypatch, mitmdump_proc, running_polls=None):
+    if running_polls is None:
+        running_polls = len(mitmdump_proc.stdout.chunks)
+
+    def popen(cmd, **kwargs):
+        if cmd[:3] == ["docker", "run", "--rm"]:
+            return mitmdump_proc
+        if cmd[:2] == ["docker", "exec"]:
+            return _RunningProc(running_polls)
+        return Proc(return_code=0)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", popen)
+    monkeypatch.setattr(worker.os, "set_blocking", lambda fd, blocking: None)
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(worker.uuid, "uuid4", lambda: type("U", (), {"hex": "abc"})())
+    monkeypatch.setattr(worker, "unix_command_image", lambda: "image")
+    ingest_queue = Queue()
+    result_queue = Queue()
+    _do_busting(ingest_queue, result_queue, DirBustingQueueItem("ctx", "https://example.com"))
+    return ingest_queue, result_queue
+
+
 def test_dir_busting_worker_delegates_to_do_busting(monkeypatch):
     calls = []
     monkeypatch.setattr(worker, "_do_busting", lambda **kwargs: calls.append(kwargs))
@@ -130,3 +208,126 @@ def test_do_busting_handles_mitmdump_immediate_exit_and_buster_start_failure(mon
     _do_busting(Queue(), result_queue, DirBustingQueueItem("ctx", "https://example.com"))
     assert len(result_queue.items) == 1
     assert result_queue.items[0].url is None
+
+
+def test_do_busting_reassembles_partial_json_line(monkeypatch):
+    line = katana_line()
+    third = len(line) // 3
+    chunks = [line[:third], _BLOCKING, line[third:2 * third], _BLOCKING, line[2 * third:]]
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc(chunks, timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == [line]
+    assert result_queue.items[0].url == "https://example.com/admin"
+    assert result_queue.items[-1].url is None
+
+
+def test_do_busting_reassembles_partial_line_in_drain(monkeypatch):
+    line = katana_line()
+    third = len(line) // 3
+    chunks = [line[:third], line[third:2 * third], line[2 * third:]]
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc(chunks, timeout_on_wait=True), running_polls=0
+    )
+
+    assert ingest_queue.items == [line]
+    assert result_queue.items[0].url == "https://example.com/admin"
+
+
+def test_do_busting_processes_complete_lines_in_one_chunk(monkeypatch):
+    first = katana_line()
+    second = katana_line("https://example.com/other")
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc([first + second], timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == [first, second]
+    assert [item.url for item in result_queue.items[:-1]] == [
+        "https://example.com/admin",
+        "https://example.com/other",
+    ]
+    assert result_queue.items[-1].url is None
+
+
+def test_do_busting_skips_malformed_complete_line_and_continues(monkeypatch):
+    line = katana_line()
+    chunks = ['{"request": not-json\n', line]
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc(chunks, timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == [line]
+    assert result_queue.items[0].url == "https://example.com/admin"
+
+
+def test_do_busting_flushes_valid_unterminated_line_at_eof(monkeypatch):
+    line = katana_line()[:-1]
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc([line], timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == [line]
+    assert result_queue.items[0].url == "https://example.com/admin"
+
+
+def test_do_busting_ignores_unterminated_non_request_fragment_at_eof(monkeypatch):
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc(["noise"], timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == []
+    assert len(result_queue.items) == 1
+    assert result_queue.items[0].url is None
+
+
+def test_do_busting_discards_truncated_fragment_at_eof(monkeypatch):
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc(['{"request": "part1'], timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == []
+    assert len(result_queue.items) == 1
+    assert result_queue.items[0].url is None
+
+
+def test_do_busting_tolerates_empty_reads_while_buster_runs(monkeypatch):
+    line = katana_line()
+    half = len(line) // 2
+    chunks = ["", line[:half], line[half:]]
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc(chunks, timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == [line]
+    assert result_queue.items[0].url == "https://example.com/admin"
+
+
+def test_do_busting_flushes_unterminated_line_on_blocking_io_in_drain(monkeypatch):
+    line = katana_line()[:-1]
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc([line, _BLOCKING], timeout_on_wait=True), running_polls=0
+    )
+
+    assert ingest_queue.items == [line]
+    assert result_queue.items[0].url == "https://example.com/admin"
+
+
+def test_do_busting_tolerates_eof_error_from_stdout(monkeypatch):
+    ingest_queue, result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc([_EOF], timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == []
+    assert len(result_queue.items) == 1
+    assert result_queue.items[0].url is None
+
+
+def test_do_busting_discards_oversized_unterminated_line(monkeypatch):
+    monkeypatch.setattr(worker, "_MAX_STDOUT_LINE_BYTES", 16)
+    line = katana_line()
+    ingest_queue, _result_queue = _run_with_mitmdump(
+        monkeypatch, ChunkedProc(["x" * 32, line], timeout_on_wait=True)
+    )
+
+    assert ingest_queue.items == [line]

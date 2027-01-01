@@ -26,6 +26,10 @@ from shyhurricane.utils import PortScanResult, PortScanResults, unix_command_ima
 
 NMAP_DOCUMENT_VERSION = 2
 
+# Matches the 30m `timeout` wrappers used by the spider and dir-busting workers,
+# so a single slow scan cannot wedge the task-router worker indefinitely.
+PORT_SCAN_TIMEOUT_SECONDS = 1800
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,7 +49,8 @@ class PortScanContext:
             self.portscan_embedder.warm_up()
 
 
-def port_scan_worker(ctx: PortScanContext, item: PortScanQueueItem, result_queue: Queue[PortScanResults]):
+def port_scan_worker(ctx: PortScanContext, item: PortScanQueueItem, result_queue: Queue[PortScanResults],
+                     stop_event=None):
     nmap_store = ctx.nmap_store
     nmap_embedder = ctx.nmap_embedder
     portscan_store = ctx.portscan_store
@@ -63,9 +68,10 @@ def port_scan_worker(ctx: PortScanContext, item: PortScanQueueItem, result_queue
             item_100.ports = list(map(str, bitfield_to_ports(top_ports_100)))
             logger.info("Performing an initial port scan with %d ports", top_ports_100.count())
             _do_port_scan(result_queue, item_100, nmap_store, nmap_embedder, portscan_store, portscan_embedder,
-                          True, item.retry)
+                          True, item.retry, stop_event=stop_event)
 
-    _do_port_scan(result_queue, item, nmap_store, nmap_embedder, portscan_store, portscan_embedder, False, item.retry)
+    _do_port_scan(result_queue, item, nmap_store, nmap_embedder, portscan_store, portscan_embedder, False, item.retry,
+                  stop_event=stop_event)
 
 
 def _queue_failure(result_queue, item, runtime_ts, has_more, error) -> None:
@@ -92,6 +98,7 @@ def _do_port_scan(
         portscan_embedder: Component,
         has_more: bool = False,
         retry: bool = False,
+        stop_event=None,
 ) -> None:
     if not retry:
         if stored_results := get_stored_port_scan_results(item, nmap_store, portscan_store):
@@ -134,10 +141,23 @@ def _do_port_scan(
     timestamp = datetime.fromtimestamp(runtime_ts).isoformat()
 
     logger.info(f"port scan with command {' '.join(final_command)}")
+    if stop_event is not None and stop_event.is_set():
+        logger.info("Port scan for %s stopped before launch", item.targets)
+        _queue_failure(result_queue, item, runtime_ts, has_more,
+                       f"Port scan for {item.targets} was stopped before it started")
+        return None
     with tempfile.TemporaryFile(mode="w+") as output_file:
         proc = subprocess.Popen(final_command, universal_newlines=True, stdout=output_file.fileno(),
                                 stderr=subprocess.DEVNULL)
-        return_code = proc.wait()
+        try:
+            return_code = proc.wait(timeout=PORT_SCAN_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            logger.error("Port scan for %s timed out after %d seconds: %s", item.targets,
+                         PORT_SCAN_TIMEOUT_SECONDS, ' '.join(final_command))
+            proc.kill()
+            _queue_failure(result_queue, item, runtime_ts, has_more,
+                           f"Port scan for {item.targets} timed out after {PORT_SCAN_TIMEOUT_SECONDS} seconds")
+            return None
         if return_code != 0:
             logger.error("Port scan for %s returned exit code %d: %s", item.targets, return_code,
                          ' '.join(final_command))

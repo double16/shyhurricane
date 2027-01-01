@@ -58,6 +58,51 @@
 
 ### Fixes
 
+- Report an invalid `TEMPERATURE` value as a clear configuration error instead of a bare `ValueError` traceback at startup.
+- Return `None` instead of crashing on malformed `web://` URIs in `fetch_web_resource_content`.
+- Raise a single `ValueError` naming the input from `coerce_to_list` on malformed JSON-array or comma-separated values instead of leaking raw parse errors.
+- Bound graph cache-lease waits and allow same-process re-entry, so a live holder no longer stalls workers for up to an hour.
+- Tolerate progress-report send failures (e.g. a disconnected client) instead of aborting the tool operation.
+- Retry ineligible or transiently failing inventory generations on the next cleanup pass instead of advancing past them.
+- Reject non-HTTP(S) and malformed URLs in `spider_website` and `directory_buster` before queueing, normalizing bare hosts to `http://` URLs.
+- Keep `queue_failures` working on large queue databases instead of aborting on the progress-handler limit.
+- Bound Burp issue markdown fields to 1024 characters, matching the existing evidence clips.
+- Fall back to explicit targets when the LLM website-context pipeline fails instead of aborting `find_web_resources`.
+- Accept Burp CSV plain-text header blocks with one or two headers, so minimal exchanges are no longer dropped.
+- Match investigation `response_to_sink` and `navigation` rules against host and host:port finding targets, not only full URLs.
+- Buffer non-blocking directory-busting output until a complete line is available, so partial JSON lines are no longer discarded.
+- Bound `ingest.py` health and submission requests with a timeout and exit non-zero when submissions fail or katana lines are skipped.
+- Fix `index_http_url` additional-host munging for IPv6 and userinfo URLs, so requests reach the replacement host with the original Host header.
+- Substitute every target placeholder in each expanded query, so queries containing both placeholders no longer retain one.
+- Normalize netloc queries before matching indexed resources, so case, leading-zero port, and unbracketed IPv6 variants match canonical netlocs.
+- Set the managed Neo4j initial password before first start, and rotate the password when `NEO4J_PASSWORD` changes on an existing store.
+- Recover stale guardian records when the guardian dies on the same boot instead of requiring manual deletion of `runtime.json`.
+- Match IP-literal graph scopes only against the exact IP address, instead of also matching hostnames ending in the literal.
+- Bracket IPv6 hosts in target netlocs and URLs, accept bare and bracketed IPv6 targets without a port, and make `with_port` update URL-form targets.
+- Decode alternate IPv4 encodings (decimal, hex, octal, and short forms) when classifying public targets, so encoded public addresses receive the default scan rate limit.
+- Return a well-formed empty result instead of `None` from graph queries when no result is produced, preventing crashes in graph tools.
+- HTML-escape URLs in the replay proxy 404 page to prevent reflected XSS.
+- Preserve relationships owned by other publications when cleaning up retired graph publications.
+- Reject out-of-range or non-numeric ports and reversed port ranges in `port_scan` instead of queueing them.
+- Skip malformed stored records in the replay proxy instead of crashing, and return generic 500 responses without exception details.
+- Fix `site:` netloc matching raising on bare IPv6 addresses, including zone IDs.
+- Record findings with invalid targets as queue failures instead of silently acknowledging them.
+- Verify Qdrant identity during native-database readiness and retry launches when allocated ports are taken before the child binds.
+- Reject type-malformed Nuclei findings with HTTP 400 instead of crashing with HTTP 500 during rendering.
+- Reject active scanning tools (spidering, directory busting, port scanning) with an explicit error when open-world access is disabled, instead of relying on an assert that `PYTHONOPTIMIZE` strips.
+- Use OpenAI embedders when `OPENAI_MODEL` is configured instead of falling back to local SentenceTransformers.
+- Use a read-only `/health` check in `ingest.py` instead of posting an empty ingest item, so verification no longer creates bogus queue entries.
+- Skip malformed Katana entries instead of discarding the whole batch, so valid entries are no longer lost.
+- Drop stored response headers with CRLF, control characters, or invalid names when replaying through the proxy,
+  preventing response splitting while replaying the remaining headers.
+- Reject invalid SNI and CONNECT hosts when minting proxy certificates, so traversal payloads no longer write
+  private keys outside the certificate directory.
+- Bound graph-capture retries in the ingest worker so a permanently failing item is marked failed instead of blocking later items.
+- Treat only explicit true-like boolean configuration values as enabled, so `OPEN_WORLD=off` and unrecognized values disable open-world access instead of enabling it.
+- Reject unsafe wordlist paths containing shell metacharacters in directory busting instead of interpolating them into a shell command.
+- Bound port scans so a slow scan no longer blocks the task-router worker indefinitely.
+- Stream and discard replay-proxy request bodies in bounded chunks instead of buffering them in full,
+  so large POST/PUT bodies no longer exhaust proxy memory.
 - Support Google GenAI Haystack 8.0 retry counting, where `max_retries` counts retries after the initial attempt.
 - Serialize all `ArtifactStore` schema DDL under the existing `schema` file lock so concurrent openers of
   a fresh store no longer fail with `database schema has changed`.
@@ -110,6 +155,9 @@
   Preserve an explicit incomplete status when pending content or graph evidence is unavailable.
 - Always show the primary Qdrant findings collection count first in dashboard database statistics,
   including when it is zero or outside the top five collections.
+- Skip duplicate finding points returned by a live Qdrant scroll instead of aborting the ingestion export.
+- Return `http://hostname` for port-less recommended URLs instead of raising a `TypeError`.
+- Reject port 0 in bare `host:0` targets, matching URL-form targets.
 
 ## 0.2.0
 
