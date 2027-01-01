@@ -2,6 +2,7 @@ import queue
 from unittest.mock import AsyncMock
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 import shyhurricane.mcp_server.tools.directory_buster as directory
 from shyhurricane.mcp_server.tools.find_wordlists import FindWordlistsResult
@@ -269,6 +270,70 @@ async def test_directory_buster_returns_pending_when_result_queue_is_empty(monke
     assert server_context.task_queue.put_items[0].user_agent == "agent"
     assert result.urls == []
     assert result.scan_complete is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd",
+    "file://example.com/secret",
+    "ftp://example.com/file",
+    "javascript:alert(1)",
+    "data:text/html,hello",
+    "not a url",
+    "://example.com/",
+    "//example.com/",
+    "http://",
+    "http://example.com:99999/",
+    "http://example.com:abc/",
+    "example.com:99999",
+    "example.com:abc",
+    "",
+    "   ",
+])
+async def test_directory_buster_rejects_non_http_and_malformed_urls_without_queueing(monkeypatch, url):
+    server_context = ServerContext()
+    patch_context(monkeypatch, server_context)
+    monkeypatch.setattr(directory, "validate_wordlist", AsyncMock(side_effect=AssertionError("must not run")))
+    monkeypatch.setattr(directory, "ensure_work_path", AsyncMock(side_effect=AssertionError("must not run")))
+
+    with pytest.raises(ToolError, match="valid HTTP or HTTPS URL"):
+        await directory.directory_buster(Ctx(), url, wordlist="/tmp/words.txt", timeout_seconds=30)
+
+    assert server_context.task_queue.put_items == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "https://example.com/",
+    "http://example.com:8080/path?q=1",
+    "https://[2001:db8::1]:8443/x",
+    "http://target.local/path/FUZZ",
+    "https://example.com/FUZZ",
+])
+async def test_directory_buster_queues_valid_http_urls_unchanged(monkeypatch, url):
+    server_context = ServerContext()
+    patch_context(monkeypatch, server_context)
+
+    result = await directory.directory_buster(Ctx(), url, timeout_seconds=30)
+
+    assert server_context.task_queue.put_items[0].uri == url
+    assert result.starting_url == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url,expected", [
+    ("example.com", "http://example.com"),
+    ("example.com:8080/path", "http://example.com:8080/path"),
+    ("example.com/FUZZ", "http://example.com/FUZZ"),
+    ("[2001:db8::1]:8443", "http://[2001:db8::1]:8443"),
+])
+async def test_directory_buster_normalizes_bare_hosts_to_http(monkeypatch, url, expected):
+    server_context = ServerContext()
+    patch_context(monkeypatch, server_context)
+
+    await directory.directory_buster(Ctx(), url, timeout_seconds=30)
+
+    assert server_context.task_queue.put_items[0].uri == expected
 
 
 @pytest.mark.asyncio

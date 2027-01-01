@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Reject non-HTTP(S) and malformed URLs in `spider_website` and `directory_buster` before queueing, normalizing bare hosts to `http://` URLs.
 - Keep `queue_failures` working on large queue databases instead of aborting on the progress-handler limit.
 - Bound Burp issue markdown fields to 1024 characters, matching the existing evidence clips.
 - Fall back to explicit targets when the LLM website-context pipeline fails instead of aborting `find_web_resources`.

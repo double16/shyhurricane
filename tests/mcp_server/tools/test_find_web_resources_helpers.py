@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from haystack import Document
+from mcp.server.mcpserver.exceptions import ToolError
 from haystack_integrations.document_stores.qdrant.converters import convert_id
 from qdrant_client.http import models as qm
 
@@ -603,6 +604,78 @@ async def test_spider_website_queues_work_requeues_other_context_and_collects_re
     assert result.scan_complete is True
     assert ctx.messages == ["Found: https://example.com/found"]
     assert ctx.progress == [(1, None, "Found: https://example.com/found")]
+
+
+def _patch_spider(monkeypatch, server, recent):
+    patch_server_context(monkeypatch, server)
+    monkeypatch.setattr(resources, "log_tool_history", noop)
+    monkeypatch.setattr(resources, "get_additional_http_headers", lambda ctx, headers=None: headers or {})
+    monkeypatch.setattr(resources, "get_rate_limit_requests_per_second", lambda url, override=None: None)
+    monkeypatch.setattr(resources, "get_additional_hosts", lambda ctx, additional=None: additional or {})
+    monkeypatch.setattr(resources, "is_spider_time_recent", AsyncMock(return_value=recent))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd",
+    "file://example.com/secret",
+    "ftp://example.com/file",
+    "javascript:alert(1)",
+    "data:text/html,hello",
+    "not a url",
+    "://example.com/",
+    "//example.com/",
+    "http://",
+    "http://example.com:99999/",
+    "http://example.com:abc/",
+    "example.com:99999",
+    "example.com:abc",
+    "",
+    "   ",
+])
+async def test_spider_website_rejects_non_http_and_malformed_urls_without_queueing(monkeypatch, url):
+    server = SpiderServerContext()
+    _patch_spider(monkeypatch, server, recent=None)
+    monkeypatch.setattr(
+        resources, "is_spider_time_recent", AsyncMock(side_effect=AssertionError("must not run")))
+
+    with pytest.raises(ToolError, match="valid HTTP or HTTPS URL"):
+        await resources.spider_website(ToolCtx(), url, timeout_seconds=30)
+
+    assert server.task_queue.put_items == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "https://example.com/",
+    "http://example.com:8080/path?q=1",
+    "https://[2001:db8::1]:8443/x",
+    "http://user@example.com/path",
+])
+async def test_spider_website_queues_valid_http_urls_unchanged(monkeypatch, url):
+    server = SpiderServerContext()
+    _patch_spider(monkeypatch, server, recent=False)
+
+    result = await resources.spider_website(ToolCtx(), url, timeout_seconds=30)
+
+    assert server.task_queue.put_items[0].uri == url
+    assert result.url == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url,expected", [
+    ("example.com", "http://example.com"),
+    ("example.com:8080/path", "http://example.com:8080/path"),
+    ("[2001:db8::1]:8443", "http://[2001:db8::1]:8443"),
+])
+async def test_spider_website_normalizes_bare_hosts_to_http(monkeypatch, url, expected):
+    server = SpiderServerContext()
+    _patch_spider(monkeypatch, server, recent=False)
+
+    result = await resources.spider_website(ToolCtx(), url, timeout_seconds=30)
+
+    assert server.task_queue.put_items[0].uri == expected
+    assert result.url == expected
 
 
 class Pipeline:

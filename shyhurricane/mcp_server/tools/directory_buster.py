@@ -26,6 +26,7 @@ from shyhurricane.mcp_server import (
 from shyhurricane.mcp_server.progress import progress_scope, report_progress
 from shyhurricane.mcp_server.session_state import ensure_work_path
 from shyhurricane.mcp_server.tools.find_wordlists import find_wordlists_all as find_wordlists
+from shyhurricane.mcp_server.tools.http_url import require_http_url
 from shyhurricane.mcp_server.tools.open_world import require_open_world
 from shyhurricane.rate_limit import RateLimitRequestsPerSecondField, get_rate_limit_requests_per_second
 from shyhurricane.result_pages import Pagination, paged_results
@@ -171,9 +172,9 @@ async def directory_buster(
     server_ctx = await get_server_context()
     require_open_world(server_ctx)
 
-    context_id = ctx.request_context.lifespan_context.app_context_id
+    url = require_http_url(url)
 
-    url = url.strip()
+    context_id = ctx.request_context.lifespan_context.app_context_id
     depth = min(5, max(1, depth))
 
     if wordlist:
