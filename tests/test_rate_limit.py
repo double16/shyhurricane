@@ -6,7 +6,11 @@ from mcp.server import MCPServer
 from pydantic import TypeAdapter, ValidationError
 
 import shyhurricane.rate_limit as rate_limit
-from shyhurricane.rate_limit import RateLimitRequestsPerSecondField, get_rate_limit_requests_per_second
+from shyhurricane.rate_limit import (
+    RateLimitRequestsPerSecondField,
+    _is_public_target,
+    get_rate_limit_requests_per_second,
+)
 
 
 @pytest.mark.parametrize(
@@ -23,10 +27,42 @@ def test_get_rate_limit_requests_per_second_public(target):
 @pytest.mark.parametrize(
     "target",
     ["target.local", "192.168.1.1", "127.0.0.1", "co.uk", "::1", "fc00::1",
-     "http://192.168.1.1:8080/path", "http://[::1]:8000/", "localhost:8000", "http://", "http://[", ""]
+     "http://192.168.1.1:8080/path", "http://[::1]:8000/", "localhost:8000", "http://", "http://[", "",
+     ":::", "http://example.com:99999/", "example.com."]
 )
 def test_get_rate_limit_requests_per_second_private(target):
     assert get_rate_limit_requests_per_second(target) is None
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["2130706433", "0x7f000001", "0X7F000001", "0177.0.0.1", "127.1", "127.0.1", "0x7f.1", "0x7f.0.0.1",
+     "167772161", "3232235777", "http://2130706433/", "http://0177.0.0.1:8080/path", "http://127.1/",
+     "http://0x7f.1/", "http://0x7f000001:8080/"]
+)
+def test_alternate_encodings_of_private_addresses_are_not_public(target):
+    assert _is_public_target(target) is False
+    assert get_rate_limit_requests_per_second(target) is None
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["134744072", "0x08080808", "010.010.010.010", "8.8.2056", "8.526344", "010.0.0.1",
+     "http://134744072:8080/", "http://010.010.010.010/", "http://0x08080808/"]
+)
+def test_alternate_encodings_of_public_addresses_are_public(target):
+    assert _is_public_target(target) is True
+    assert get_rate_limit_requests_per_second(target) == 5
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["256.0.0.1", "8.8.8.256", "4294967296", "0x100000000", "99999999999", "1.2.3.4.5", "08.8.8.8",
+     "127.0.0.1.", "http://256.0.0.1/", "http://99999999999/"]
+)
+def test_undecodable_ip_like_targets_fail_toward_limiting(target):
+    assert _is_public_target(target) is True
+    assert get_rate_limit_requests_per_second(target) == 5
 
 
 @pytest.mark.parametrize("override", [0, 1, 7, 500])
