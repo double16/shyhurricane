@@ -48,6 +48,41 @@ def parse_headers(header_str: str) -> dict:
     return headers
 
 
+_request_line_re = re.compile(r"^[A-Z]+ \S+ HTTP/\d+(?:\.\d+)?$")
+_status_line_re = re.compile(r"^HTTP/\d+(?:\.\d+)? \d{3}(?: .*)?$")
+
+
+def _is_header_line(line: str) -> bool:
+    return ":" in line and _http_header_key_re.match(line.split(":", 1)[0].strip()) is not None
+
+
+def _looks_like_header_block(column: str, headers: dict) -> bool:
+    """Return True when a plain-text column is a request/response header block.
+
+    Blocks with more than two headers keep the historical acceptance rule.
+    Smaller blocks are accepted only when every line before the first blank
+    line (the header section) is a header line, optionally preceded by a
+    request or status line. This admits minimal one- and two-header blocks
+    without treating a bare status value, plain body text, or a body fragment
+    containing an incidental colon as headers; bare status values are also
+    consumed by the status check before this helper is reached.
+    """
+    if not headers:
+        return False
+    if len(headers) > 2:
+        return True
+    for idx, line in enumerate(column.splitlines()):
+        if not line.strip():
+            break
+        stripped = line.strip()
+        if _is_header_line(stripped):
+            continue
+        if idx == 0 and (_request_line_re.match(stripped) or _status_line_re.match(stripped)):
+            continue
+        return False
+    return True
+
+
 def http_csv_generator(iterable) -> Generator[IngestableRequestResponse, None, None]:
     # Burp Logger++ does not always emit a header line so we're guessing
     csv.field_size_limit(sys.maxsize)
@@ -106,7 +141,7 @@ def http_csv_generator(iterable) -> Generator[IngestableRequestResponse, None, N
 
             try:
                 headers = parse_headers(column)
-                if len(headers) > 2:
+                if _looks_like_header_block(column, headers):
                     if request_headers is None:
                         request_headers = headers
                         continue
