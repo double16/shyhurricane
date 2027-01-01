@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Set the managed Neo4j initial password before first start, and rotate the password when `NEO4J_PASSWORD` changes on an existing store.
 - Recover stale guardian records when the guardian dies on the same boot instead of requiring manual deletion of `runtime.json`.
 - Match IP-literal graph scopes only against the exact IP address, instead of also matching hostnames ending in the literal.
 - Bracket IPv6 hosts in target netlocs and URLs, accept bare and bracketed IPv6 targets without a port, and make `with_port` update URL-form targets.
