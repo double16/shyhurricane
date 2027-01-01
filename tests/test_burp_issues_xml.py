@@ -6,7 +6,7 @@ import io
 import pytest
 from lxml import etree
 
-from shyhurricane.burp_issues_xml import burp_xml_records
+from shyhurricane.burp_issues_xml import MAX_MARKDOWN_TEXT_LENGTH, burp_xml_records
 
 
 def issue(extra="", severity="High", confidence="Certain"):
@@ -141,3 +141,69 @@ def test_no_headers_or_bodies():
     records = parse(issue('<requestresponse><request>GET / HTTP/2</request>'
                           '<response>HTTP/2 200</response></requestresponse>'))
     assert records[0][0] == "finding"
+
+
+def test_markdown_bound_is_1024():
+    assert MAX_MARKDOWN_TEXT_LENGTH == 1024
+
+
+def test_oversized_background_detail_and_remediation_are_clipped():
+    fields = (("issueBackground", "B"), ("issueDetail", "D"),
+              ("remediationDetail", "R"), ("remediationBackground", "S"))
+    extra = "".join(f"<{tag}>{char * 200_000}</{tag}>" for tag, char in fields)
+    markdown = parse(issue(extra))[0][1]["markdown"]
+    for _, char in fields:
+        assert char * MAX_MARKDOWN_TEXT_LENGTH in markdown
+        assert char * (MAX_MARKDOWN_TEXT_LENGTH + 1) not in markdown
+    assert len(markdown) < 8192
+
+
+@pytest.mark.parametrize("tag", ["location", "references", "vulnerabilityClassifications",
+                                 "issueDetailItems", "collaboratorEvent", "infiltratorEvent",
+                                 "staticAnalysis", "dynamicAnalysis", "prototypePollution"])
+def test_oversized_detail_and_event_nodes_are_clipped(tag):
+    if tag == "issueDetailItems":
+        extra = f"<issueDetailItems><issueDetailItem>{'I' * 200_000}</issueDetailItem></issueDetailItems>"
+        marker = "I"
+    else:
+        extra = f"<{tag}>{'X' * 200_000}</{tag}>"
+        marker = "X"
+    markdown = parse(issue(extra))[0][1]["markdown"]
+    assert f"\n**{tag}**\n" in markdown
+    assert marker * MAX_MARKDOWN_TEXT_LENGTH in markdown
+    assert marker * (MAX_MARKDOWN_TEXT_LENGTH + 1) not in markdown
+
+
+def test_oversized_severity_and_confidence_are_clipped_in_markdown():
+    finding = parse(issue(severity="S" * 200_000, confidence="C" * 200_000))[0][1]
+    assert "S" * MAX_MARKDOWN_TEXT_LENGTH in finding["markdown"]
+    assert "S" * (MAX_MARKDOWN_TEXT_LENGTH + 1) not in finding["markdown"]
+    assert "C" * MAX_MARKDOWN_TEXT_LENGTH in finding["markdown"]
+    assert "C" * (MAX_MARKDOWN_TEXT_LENGTH + 1) not in finding["markdown"]
+    # Parsing/metadata retain the unclipped values.
+    assert finding["metadata"]["native_severity"] == "S" * 200_000
+
+
+def test_short_fields_render_verbatim():
+    extra = ("<issueBackground>Background text</issueBackground>"
+             "<issueDetail>Detail text</issueDetail>"
+             "<remediationDetail>Fix it</remediationDetail>"
+             "<remediationBackground>Why remediation</remediationBackground>")
+    markdown = parse(issue(extra))[0][1]["markdown"]
+    assert markdown.startswith("# Test at https://example.com:8443/a?q=1\n\n**Summary**\n")
+    assert "Background text\nDetail text\n\n**Reproduction Steps**\n" in markdown
+    assert "**Solution**\nFix it\nWhy remediation\n" in markdown
+
+
+def test_field_at_bound_unchanged_and_one_over_clipped():
+    extra = ("<issueBackground>" + "B" * MAX_MARKDOWN_TEXT_LENGTH + "</issueBackground>"
+             "<issueDetail>" + "D" * (MAX_MARKDOWN_TEXT_LENGTH + 1) + "</issueDetail>"
+             "<remediationDetail>" + "R" * MAX_MARKDOWN_TEXT_LENGTH + "</remediationDetail>"
+             "<remediationBackground>" + "S" * (MAX_MARKDOWN_TEXT_LENGTH + 1) + "</remediationBackground>")
+    markdown = parse(issue(extra))[0][1]["markdown"]
+    assert "B" * MAX_MARKDOWN_TEXT_LENGTH in markdown
+    assert "D" * MAX_MARKDOWN_TEXT_LENGTH in markdown
+    assert "D" * (MAX_MARKDOWN_TEXT_LENGTH + 1) not in markdown
+    assert "R" * MAX_MARKDOWN_TEXT_LENGTH in markdown
+    assert "S" * MAX_MARKDOWN_TEXT_LENGTH in markdown
+    assert "S" * (MAX_MARKDOWN_TEXT_LENGTH + 1) not in markdown
