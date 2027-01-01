@@ -292,8 +292,8 @@ class Exporter:
         record = {"target": target, "title": title, "markdown": markdown}
         if meta.get("finding_metadata"):
             record["metadata"] = meta["finding_metadata"]
-        self.db.execute(
-            "INSERT INTO findings VALUES (?,?,?)",
+        result = self.db.execute(
+            "INSERT OR IGNORE INTO findings VALUES (?,?,?)",
             (
                 identifier,
                 canonical(record),
@@ -302,6 +302,9 @@ class Exporter:
                 ),
             ),
         )
+        if not result.rowcount:
+            self.report["duplicates"] += 1
+            return
         counts = self.report["source_records"]
         counts["finding"] = counts.get("finding", 0) + 1
 

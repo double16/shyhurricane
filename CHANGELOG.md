@@ -135,6 +135,7 @@
   Preserve an explicit incomplete status when pending content or graph evidence is unavailable.
 - Always show the primary Qdrant findings collection count first in dashboard database statistics,
   including when it is zero or outside the top five collections.
+- Skip duplicate finding points returned by a live Qdrant scroll instead of aborting the ingestion export.
 
 ## 0.2.0
 
