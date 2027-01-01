@@ -220,6 +220,139 @@ async def test_index_http_url_returns_none_for_request_exception(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("url, additional_hosts, expected_url, expected_host", [
+    # IPv6 replacement is bracketed; path, query and fragment are preserved.
+    ("http://example.com/path?debug=1#section", {"example.com": "::1"}, "http://[::1]/path?debug=1#section",
+     "example.com"),
+    # The original port is preserved when the replacement carries no port.
+    ("http://example.com:8080/path", {"example.com": "::1"}, "http://[::1]:8080/path", "example.com"),
+    ("http://[2001:db8::1]:8080/path", {"2001:db8::1": "::1"}, "http://[::1]:8080/path", "2001:db8::1"),
+    # Already-bracketed IPv6 replacements, with and without an explicit port.
+    ("http://example.com/path", {"example.com": "[::1]"}, "http://[::1]/path", "example.com"),
+    ("http://example.com/path", {"example.com": "[::1]:8443"}, "http://[::1]:8443/path", "example.com"),
+    # Userinfo is preserved and only the host after "@" is replaced.
+    ("http://user:pass@example.com/path?debug=1", {"example.com": "127.0.0.1"},
+     "http://user:pass@127.0.0.1/path?debug=1", "example.com"),
+    ("http://user:pass@example.com:8080/path", {"example.com": "::1"},
+     "http://user:pass@[::1]:8080/path", "example.com"),
+    # IPv4 and normal hostname munging regressions.
+    ("http://example.com:8080/path", {"example.com": "127.0.0.1"}, "http://127.0.0.1:8080/path", "example.com"),
+    ("https://example.com/app.js", {"example.com": "127.0.0.1"}, "https://127.0.0.1/app.js", "example.com"),
+    # An explicit replacement port wins over the original port.
+    ("http://example.com:8080/path", {"example.com": "127.0.0.1:8443"}, "http://127.0.0.1:8443/path", "example.com"),
+    ("http://example.com/path", {"example.com": "internal.example.com"}, "http://internal.example.com/path",
+     "example.com"),
+])
+async def test_index_http_url_additional_hosts_munging(monkeypatch, http_tool_context, url, additional_hosts,
+                                                         expected_url, expected_host):
+    client = FakeAsyncClient()
+    monkeypatch.setattr(indexers.httpx, "AsyncClient", lambda: client)
+
+    async def transform(ctx, body):
+        return body
+
+    monkeypatch.setattr(indexers, "deobfuscate_javascript_full", transform)
+    result = await indexers.index_http_url(None, url, additional_hosts=additional_hosts)
+
+    assert client.requests[0]["url"] == expected_url
+    assert client.requests[0]["headers"]["Host"] == expected_host
+    assert result.url == url
+    assert len(http_tool_context.ingest_queue.items) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [
+    "", "   ", "not a host", "127.0.0.1/evil", "127.0.0.1:99999", "127.0.0.1:abc", "999.999.999.999",
+    "[::1", "[127.0.0.1]", "bad_host", ":::", "127.0.0.1:", ":8080", "[::1]extra", "example.com:99999",
+])
+async def test_index_http_url_invalid_additional_host_rejected(monkeypatch, http_tool_context, replacement):
+    def unexpected_client():
+        pytest.fail("Invalid additional_hosts must not issue a request")
+
+    monkeypatch.setattr(indexers.httpx, "AsyncClient", unexpected_client)
+    with pytest.raises(ToolError, match="additional_hosts value"):
+        await indexers.index_http_url(None, "http://example.com/path", additional_hosts={"example.com": replacement})
+    assert http_tool_context.ingest_queue.items == []
+
+
+def test_munge_url_with_additional_host_userinfo_and_invalid_inputs():
+    assert (indexers._munge_url_with_additional_host("http://user@example.com/", "127.0.0.1")
+            == "http://user@127.0.0.1/")
+    with pytest.raises(ToolError, match="additional_hosts value"):
+        indexers._munge_url_with_additional_host("http://example.com/", None)
+    with pytest.raises(ToolError, match="additional_hosts value"):
+        indexers._munge_url_with_additional_host("http://example.com/", 127)
+    with pytest.raises(ToolError, match="valid HTTP or HTTPS URL"):
+        indexers._munge_url_with_additional_host("http://example.com:wrong/", "127.0.0.1")
+    with pytest.raises(ToolError, match="valid HTTP or HTTPS URL"):
+        indexers._munge_url_with_additional_host("http:///path", "127.0.0.1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url, additional_hosts, expected_url", [
+    ("http://example.com/path", {"example.com": "[::1]:8443"}, "http://[::1]:8443/path"),
+    ("http://example.com:8080/path", {"example.com": "127.0.0.1:8443"}, "http://127.0.0.1:8443/path"),
+    ("http://example.com/path", {"example.com": "internal.example.com"}, "http://internal.example.com/path"),
+])
+async def test_index_http_url_real_filter_port_and_hostname_replacements(monkeypatch,
+                                                                           real_additional_hosts_tool_context,
+                                                                           url, additional_hosts, expected_url):
+    server_ctx, tool_ctx = real_additional_hosts_tool_context
+    client = FakeAsyncClient()
+    monkeypatch.setattr(indexers.httpx, "AsyncClient", lambda: client)
+
+    async def transform(ctx, body):
+        return body
+
+    monkeypatch.setattr(indexers, "deobfuscate_javascript_full", transform)
+    result = await indexers.index_http_url(tool_ctx, url, additional_hosts=additional_hosts)
+
+    assert client.requests[0]["url"] == expected_url
+    assert client.requests[0]["headers"]["Host"] == "example.com"
+    assert result.url == url
+    assert len(server_ctx.ingest_queue.items) == 1
+
+
+@pytest.mark.asyncio
+async def test_index_http_url_real_filter_bare_ipv6_replacement(monkeypatch,
+                                                                 real_additional_hosts_tool_context):
+    server_ctx, tool_ctx = real_additional_hosts_tool_context
+    client = FakeAsyncClient()
+    monkeypatch.setattr(indexers.httpx, "AsyncClient", lambda: client)
+
+    async def transform(ctx, body):
+        return body
+
+    monkeypatch.setattr(indexers, "deobfuscate_javascript_full", transform)
+    result = await indexers.index_http_url(
+        tool_ctx, "http://example.com/path", additional_hosts={"example.com": "::1"},
+    )
+
+    assert client.requests[0]["url"] == "http://[::1]/path"
+    assert client.requests[0]["headers"]["Host"] == "example.com"
+    assert result.url == "http://example.com/path"
+    assert len(server_ctx.ingest_queue.items) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["256.0.0.1", "a:b:c"])
+async def test_index_http_url_real_filter_invalid_replacement_rejected(monkeypatch,
+                                                                        real_additional_hosts_tool_context,
+                                                                        replacement):
+    server_ctx, tool_ctx = real_additional_hosts_tool_context
+
+    def unexpected_client():
+        pytest.fail("Invalid additional_hosts must not issue a request")
+
+    monkeypatch.setattr(indexers.httpx, "AsyncClient", unexpected_client)
+    with pytest.raises(ToolError, match="additional_hosts value"):
+        await indexers.index_http_url(
+            tool_ctx, "http://example.com/path", additional_hosts={"example.com": replacement},
+        )
+    assert server_ctx.ingest_queue.items == []
+
+
+@pytest.mark.asyncio
 async def test_ingest_waits_for_durable_write_without_blocking_http_loop(tmp_path, monkeypatch):
     import asyncio
     from threading import Event
@@ -364,6 +497,37 @@ def http_tool_context(monkeypatch):
     monkeypatch.setattr(indexers, "get_additional_http_headers", lambda ctx, headers=None: headers or {})
     monkeypatch.setattr(indexers, "get_additional_hosts", lambda ctx, additional=None: additional or {})
     return ctx
+
+
+class _RealHostsLifespanContext:
+    def __init__(self):
+        self.cached_get_additional_hosts = {}
+        self.http_headers = {}
+
+
+class _RealHostsRequestContext:
+    def __init__(self):
+        self.lifespan_context = _RealHostsLifespanContext()
+
+
+class RealAdditionalHostsContext:
+    def __init__(self):
+        self.request_context = _RealHostsRequestContext()
+
+
+@pytest.fixture
+def real_additional_hosts_tool_context(monkeypatch):
+    """Server context plus a ctx for the real ``get_additional_hosts`` filter.
+
+    Unlike ``http_tool_context``, ``get_additional_hosts`` is not stubbed, so
+    values that are not bare IPs are dropped by the shared filter, as in
+    production. Returns ``(server_ctx, tool_ctx)``.
+    """
+    server_ctx = ServerContext()
+    patch_context(monkeypatch, server_ctx)
+    monkeypatch.setattr(indexers, "log_tool_history", noop)
+    monkeypatch.setattr(indexers, "get_additional_http_headers", lambda ctx, headers=None: headers or {})
+    return server_ctx, RealAdditionalHostsContext()
 
 
 def mock_http_response(monkeypatch, response):

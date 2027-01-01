@@ -1,10 +1,12 @@
+import ipaddress
 import json
 import logging
+import re
 import sqlite3
 import subprocess
 from datetime import datetime
 from typing import Annotated, Any, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpx
 import requests
@@ -62,6 +64,98 @@ def _serialize_request_body(body: str | dict[str, Any] | None, headers: dict[str
     if not media_type:
         headers[content_type_header] = "application/x-www-form-urlencoded"
     return encoded
+
+
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+
+
+def _invalid_additional_host(replacement: object) -> ToolError:
+    return ToolError(f"additional_hosts value {replacement!r} is not a valid host")
+
+
+def _parse_replacement_port(port_text: str, replacement: object) -> int:
+    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        raise _invalid_additional_host(replacement)
+    return int(port_text)
+
+
+def _validate_replacement_hostname(host: str, replacement: object) -> None:
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
+    # Dotted-numeric values that are not valid IPv4 addresses are invalid hosts.
+    if host and all(char.isdigit() or char == "." for char in host):
+        raise _invalid_additional_host(replacement)
+    if not host or not _HOSTNAME_RE.match(host) or ".." in host:
+        raise _invalid_additional_host(replacement)
+
+
+def _parse_replacement_host(replacement: object) -> tuple[str, Optional[int]]:
+    """Return ``(formatted_host, port)`` for an ``additional_hosts`` value.
+
+    Values normally carry a bare IP address (``::1`` or ``127.0.0.1``); bracketed
+    IPv6 and an explicit ``host:port`` are also accepted. IPv6 hosts are returned
+    bracketed so they can be placed in a URL netloc.
+    """
+    if not isinstance(replacement, str) or not replacement.strip():
+        raise _invalid_additional_host(replacement)
+    value = replacement.strip()
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            raise _invalid_additional_host(replacement)
+        host, rest = value[1:end], value[end + 1:]
+        try:
+            if ipaddress.ip_address(host).version != 6:
+                raise ValueError
+        except ValueError:
+            raise _invalid_additional_host(replacement) from None
+        if not rest:
+            return f"[{host}]", None
+        if not rest.startswith(":"):
+            raise _invalid_additional_host(replacement)
+        return f"[{host}]", _parse_replacement_port(rest[1:], replacement)
+    if ":" in value:
+        try:
+            if ipaddress.ip_address(value).version == 6:
+                return f"[{value}]", None
+        except ValueError:
+            pass
+        if value.count(":") != 1:
+            raise _invalid_additional_host(replacement)
+        host, port_text = value.rsplit(":", 1)
+        if not host:
+            raise _invalid_additional_host(replacement)
+        _validate_replacement_hostname(host, replacement)
+        return host, _parse_replacement_port(port_text, replacement)
+    _validate_replacement_hostname(value, replacement)
+    return value, None
+
+
+def _munge_url_with_additional_host(url: str, replacement: object) -> str:
+    """Replace only the hostname in ``url`` with an ``additional_hosts`` value.
+
+    Scheme, userinfo, path, query and fragment are preserved. The original port
+    is kept unless the replacement itself carries a port, in which case the
+    replacement port wins. This avoids string-replace failures for userinfo
+    URLs (host after ``@``) and unbracketed IPv6 replacements.
+    """
+    try:
+        parts = urlsplit(url.strip())
+        original_port = parts.port
+    except ValueError as error:
+        raise ToolError("url must be a valid HTTP or HTTPS URL with a valid port") from error
+    if parts.hostname is None:
+        raise ToolError("url must be a valid HTTP or HTTPS URL with a valid port")
+    formatted_host, replacement_port = _parse_replacement_host(replacement)
+    port = replacement_port if replacement_port is not None else original_port
+    userinfo = ""
+    if "@" in parts.netloc:
+        userinfo = f"{parts.netloc.rsplit('@', 1)[0]}@"
+    netloc = f"{userinfo}{formatted_host}" + (f":{port}" if port is not None else "")
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 @mcp_instance.custom_route('/index', methods=['POST'])
@@ -197,6 +291,11 @@ async def index_http_url(
     except ValueError as error:
         raise ToolError("url must be a valid HTTP or HTTPS URL with a valid port") from error
 
+    # Capture the caller-supplied mapping before the shared filter drops values
+    # that are not bare IPs (port-carrying, bracketed, or hostname replacements).
+    # Munging below validates and applies the raw value; the filtered mapping is
+    # retained only for previously registered (bare-IP) hosts.
+    raw_additional_hosts = dict(additional_hosts)
     additional_hosts = get_additional_hosts(ctx, additional_hosts)
     if follow_redirects is None:
         follow_redirects = False
@@ -205,9 +304,18 @@ async def index_http_url(
         the_headers['User-Agent'] = user_agent
     request_body = _serialize_request_body(request_body, the_headers)
     try:
-        if parsed_url.hostname in additional_hosts:
+        if parsed_url.hostname in raw_additional_hosts:
+            # Host header keeps the original hostname (virtual-host routing);
+            # the request target is redirected to the replacement host. Use the
+            # raw value so port-carrying, bracketed, and hostname replacements
+            # are munged and invalid values raise before any request.
             the_headers['Host'] = parsed_url.hostname
-            munged_url = url.replace(f"://{parsed_url.hostname}", f"://{additional_hosts[parsed_url.hostname]}", 1)
+            munged_url = _munge_url_with_additional_host(url, raw_additional_hosts[parsed_url.hostname])
+            logger.debug("Munged URL with additional hosts: %s", munged_url)
+        elif parsed_url.hostname in additional_hosts:
+            # Registered hosts from the filtered mapping (bare IPs only).
+            the_headers['Host'] = parsed_url.hostname
+            munged_url = _munge_url_with_additional_host(url, additional_hosts[parsed_url.hostname])
             logger.debug("Munged URL with additional hosts: %s", munged_url)
         else:
             munged_url = url

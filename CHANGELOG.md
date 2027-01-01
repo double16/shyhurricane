@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Fix `index_http_url` additional-host munging for IPv6 and userinfo URLs, so requests reach the replacement host with the original Host header.
 - Substitute every target placeholder in each expanded query, so queries containing both placeholders no longer retain one.
 - Normalize netloc queries before matching indexed resources, so case, leading-zero port, and unbracketed IPv6 variants match canonical netlocs.
 - Set the managed Neo4j initial password before first start, and rotate the password when `NEO4J_PASSWORD` changes on an existing store.
