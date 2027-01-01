@@ -6,8 +6,8 @@
     "test": "c8 --check-coverage --per-file --lines 80 --branches 80 node --test test/*.cjs"
   },
   "dependencies": {
-    "@babel/parser": "^8.1.2",
-    "@babel/traverse": "^8.1.4"
+    "@babel/parser": "^8.1.9",
+    "@babel/traverse": "^8.1.8"
   },
   "devDependencies": {
     "c8": "^12.0.0"
