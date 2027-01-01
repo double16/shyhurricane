@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Bound graph cache-lease waits and allow same-process re-entry, so a live holder no longer stalls workers for up to an hour.
 - Tolerate progress-report send failures (e.g. a disconnected client) instead of aborting the tool operation.
 - Retry ineligible or transiently failing inventory generations on the next cleanup pass instead of advancing past them.
 - Reject non-HTTP(S) and malformed URLs in `spider_website` and `directory_buster` before queueing, normalizing bare hosts to `http://` URLs.

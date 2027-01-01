@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from contextlib import closing
 
 import pytest
@@ -464,11 +465,16 @@ def test_dead_expired_and_busy_cache_leases(storage, monkeypatch):
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("INSERT INTO leases VALUES ('expired',1,'old',0)")
         connection.execute("INSERT INTO leases VALUES ('dead',99999999,'old',999999999999)")
-        connection.execute("INSERT INTO leases VALUES ('busy',?,'old',999999999999)", (os.getpid(),))
     with cache_leases.cache_lease(storage.root, "expired"):
         pass
     with cache_leases.cache_lease(storage.root, "dead"):
         pass
+
+    # A live foreign holder: fake pid_exists so the waiter polls, then the
+    # sleep hook releases the row so the waiter can take over.
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO leases VALUES ('busy',424242,'old',999999999999)")
+    monkeypatch.setattr(cache_leases.psutil, "pid_exists", lambda pid: pid == 424242)
 
     def release(seconds):
         with closing(sqlite3.connect(path)) as connection, connection:
@@ -479,6 +485,102 @@ def test_dead_expired_and_busy_cache_leases(storage, monkeypatch):
         raise RuntimeError("failed factory")
     with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT count(*) FROM leases").fetchone() == (0,)
+
+
+def _lease_rows(path, reference):
+    with closing(sqlite3.connect(path)) as connection:
+        return connection.execute("SELECT pid,token,expires FROM leases WHERE ref=?", (reference,)).fetchall()
+
+
+def test_cache_lease_same_pid_reentry_acquires_immediately_and_releases_last(storage, monkeypatch):
+    from shyhurricane.graph import cache_leases
+
+    def fail_sleep(seconds):
+        pytest.fail("re-entrant acquire must not wait")
+
+    monkeypatch.setattr(cache_leases.time, "sleep", fail_sleep)
+    path = storage.root / "cache-leases.sqlite"
+    with cache_leases.cache_lease(storage.root, "nested"):
+        outer_rows = _lease_rows(path, "nested")
+        assert len(outer_rows) == 1
+        with cache_leases.cache_lease(storage.root, "nested"):
+            assert _lease_rows(path, "nested") == outer_rows
+        # Inner release is a no-op: outer lease survives until outer exit.
+        assert _lease_rows(path, "nested") == outer_rows
+    assert _lease_rows(path, "nested") == []
+
+
+def test_cache_lease_same_pid_expired_is_taken_over(storage):
+    from shyhurricane.graph import cache_leases
+
+    path = storage.root / "cache-leases.sqlite"
+    with cache_leases.cache_lease(storage.root, "stale"):
+        pass
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO leases VALUES ('stale',?,'old',0)", (os.getpid(),))
+    with cache_leases.cache_lease(storage.root, "stale"):
+        rows = _lease_rows(path, "stale")
+        assert len(rows) == 1 and rows[0][1] != "old" and rows[0][2] > 0
+    assert _lease_rows(path, "stale") == []
+
+
+def test_cache_lease_waiter_times_out_while_holder_stays_alive(storage, monkeypatch):
+    from shyhurricane.graph import cache_leases
+
+    path = storage.root / "cache-leases.sqlite"
+    with cache_leases.cache_lease(storage.root, "held"):
+        pass
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO leases VALUES ('held',424242,'other',999999999999)")
+    monkeypatch.setattr(cache_leases.psutil, "pid_exists", lambda pid: pid == 424242)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="held"):
+        with cache_leases.cache_lease(storage.root, "held", wait_timeout=0.15):
+            pytest.fail("waiter must not acquire a live lease")
+    assert time.monotonic() - started < 2
+    # Timeout does not steal the holder's lease.
+    assert _lease_rows(path, "held") == [(424242, "other", 999999999999)]
+
+
+def test_cache_lease_waiter_acquires_when_holder_exits(storage, monkeypatch):
+    from shyhurricane.graph import cache_leases
+
+    path = storage.root / "cache-leases.sqlite"
+    with cache_leases.cache_lease(storage.root, "shared"):
+        pass
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO leases VALUES ('shared',424242,'other',999999999999)")
+    monkeypatch.setattr(cache_leases.psutil, "pid_exists", lambda pid: pid == 424242)
+
+    def release(seconds):
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("DELETE FROM leases WHERE ref='shared'")
+
+    monkeypatch.setattr(cache_leases.time, "sleep", release)
+    with cache_leases.cache_lease(storage.root, "shared", wait_timeout=5):
+        assert _lease_rows(path, "shared")[0][1] != "other"
+    assert _lease_rows(path, "shared") == []
+
+
+def test_cache_lease_negative_wait_timeout_rejected(storage):
+    from shyhurricane.graph import cache_leases
+
+    with pytest.raises(ValueError, match="wait_timeout"):
+        with cache_leases.cache_lease(storage.root, "bad", wait_timeout=-1):
+            pytest.fail("negative wait_timeout must be rejected")
+
+
+def test_cached_same_key_nested_factory_does_not_stall(storage):
+    calls = []
+
+    def factory():
+        calls.append(1)
+        if len(calls) == 1:
+            return storage.cached("same-key", factory)
+        return {"value": 1}
+
+    assert storage.cached("same-key", factory) == {"value": 1}
+    assert len(calls) == 2
 
 
 def test_large_resource_starting_with_reference_prefix_is_only_content(storage):
