@@ -2,7 +2,7 @@
 
 from shyhurricane.investigation.engine import correlate
 from shyhurricane.investigation.ranking import score
-from shyhurricane.investigation.rules import derive
+from shyhurricane.investigation.rules import derive, url_matches_affected
 from tests.investigation.test_engine import PAGE, URL, Query, flow, job, node
 
 
@@ -57,6 +57,199 @@ def test_response_rule_requires_explicit_response_association_not_request_body()
     assert any(item.get("rule_id") == "response_to_sink" for item in derive(left, [right]))
     response["steps"][0]["kind"] = "REQUESTS"
     assert not any(item.get("rule_id") == "response_to_sink" for item in derive(left, [right]))
+
+
+def _response_pair(endpoint_url):
+    left, right = candidate(), candidate("b")
+    left["witnesses"].append(
+        {"relation": "response", **flow([node("input", "source"), node("endpoint", url=endpoint_url)], "RESPONSE_FROM")}
+    )
+    return left, right
+
+
+def _has_response(left, right):
+    return any(item.get("rule_id") == "response_to_sink" for item in derive(left, [right]))
+
+
+def _navigation_pair(start_url=URL, end_url=PAGE):
+    left = candidate(metadata={"vulnerability_types": ["authentication"]})
+    right = candidate("b", {"vulnerability_types": ["access_control"]})
+    left["witnesses"] = [
+        {"relation": "journey", **flow([node("start", url=start_url), node("end", url=end_url)], "NAVIGATES_TO")}
+    ]
+    right["witnesses"] = []
+    return left, right
+
+
+def _has_navigation(left, right):
+    return any(item.get("rule_id") == "navigation" for item in derive(left, [right]))
+
+
+def test_response_to_sink_matches_host_target_on_any_path_or_port():
+    left, right = _response_pair("https://example.com/elsewhere.js")
+    right["affected_urls"] = ["example.com"]
+    assert _has_response(left, right)
+    left, right = _response_pair("https://example.com:8443/elsewhere.js")
+    right["affected_urls"] = ["example.com"]
+    assert _has_response(left, right)
+    left, right = _response_pair("https://example.com/elsewhere.js")
+    right["affected_urls"] = ["other.example.com"]
+    assert not _has_response(left, right)
+
+
+def test_response_to_sink_host_port_target_matches_only_that_effective_port():
+    left, right = _response_pair("https://example.com:8443/app.js")
+    right["affected_urls"] = ["example.com:8443"]
+    assert _has_response(left, right)
+    right["affected_urls"] = ["example.com:443"]
+    assert not _has_response(left, right)
+    left, right = _response_pair(URL)
+    right["affected_urls"] = ["example.com:8443"]
+    assert not _has_response(left, right)
+    right["affected_urls"] = ["example.com:443"]
+    assert _has_response(left, right)
+    left, right = _response_pair("http://example.com/app.js")
+    right["affected_urls"] = ["example.com:80"]
+    assert _has_response(left, right)
+    right["affected_urls"] = ["example.com:443"]
+    assert not _has_response(left, right)
+
+
+def test_response_to_sink_full_url_target_keeps_host_port_path_and_scheme():
+    left, right = _response_pair(URL)
+    right["affected_urls"] = [URL]
+    assert _has_response(left, right)
+    right["affected_urls"] = ["https://example.com:443/app.js"]
+    assert _has_response(left, right)
+    for target in (
+        "https://example.com/other.js",
+        "https://example.com:8443/app.js",
+        "https://other.example.com/app.js",
+        "http://example.com/app.js",
+    ):
+        right["affected_urls"] = [target]
+        assert not _has_response(left, right), target
+
+
+def test_response_to_sink_matches_bracketed_and_bare_ipv6_targets():
+    left, right = _response_pair("https://[2001:db8::1]/app.js")
+    right["affected_urls"] = ["[2001:db8::1]"]
+    assert _has_response(left, right)
+    right["affected_urls"] = ["[2001:db8::1]:8443"]
+    assert not _has_response(left, right)
+    left, right = _response_pair("https://[2001:db8::1]:8443/app.js")
+    right["affected_urls"] = ["[2001:db8::1]:8443"]
+    assert _has_response(left, right)
+    right["affected_urls"] = ["2001:db8::1"]
+    assert _has_response(left, right)
+
+
+def test_navigation_matches_host_targets_for_journey_nodes():
+    left, right = _navigation_pair()
+    right["affected_urls"] = ["example.com"]
+    assert _has_navigation(left, right)
+    left["affected_urls"] = ["example.com"]
+    assert _has_navigation(left, right)
+    right["affected_urls"] = ["other.example.com"]
+    assert not _has_navigation(left, right)
+
+
+def test_navigation_host_port_target_matches_only_that_effective_port():
+    left, right = _navigation_pair("https://example.com:8443/start", "https://example.com:8443/page")
+    left["affected_urls"] = right["affected_urls"] = ["example.com:8443"]
+    assert _has_navigation(left, right)
+    right["affected_urls"] = ["example.com:443"]
+    assert not _has_navigation(left, right)
+    right["affected_urls"] = ["example.com"]
+    assert _has_navigation(left, right)
+    left["affected_urls"] = ["example.com:443"]
+    assert not _has_navigation(left, right)
+
+
+def test_navigation_full_url_target_keeps_host_port_and_path():
+    left, right = _navigation_pair()
+    left["affected_urls"] = [URL]
+    right["affected_urls"] = [PAGE]
+    assert _has_navigation(left, right)
+    for target in (
+        "https://example.com/other",
+        "https://example.com:8443/page",
+        "https://other.example.com/page",
+    ):
+        right["affected_urls"] = [target]
+        assert not _has_navigation(left, right), target
+    right["affected_urls"] = [PAGE]
+    left["affected_urls"] = ["https://example.com/other.js"]
+    assert not _has_navigation(left, right)
+
+
+def test_url_matches_affected_handles_case_malformed_and_degenerate_inputs():
+    assert url_matches_affected("https://example.com/app.js", ["EXAMPLE.COM"])
+    assert not url_matches_affected("https://example.com/app.js", ["bad target!"])
+    assert url_matches_affected("weird", ["weird"])
+    assert not url_matches_affected(None, ["example.com"])
+    assert not url_matches_affected("", ["example.com"])
+    assert not url_matches_affected(URL, [])
+    assert not url_matches_affected("source.js", ["example.com"])
+    assert not url_matches_affected(URL, [None])
+    assert not url_matches_affected(URL, None)
+
+
+def test_url_matches_affected_rejects_explicit_invalid_ports():
+    nodes = (
+        "https://example.com/app.js",
+        "https://example.com:8443/app.js",
+        "https://[2001:db8::1]/app.js",
+        "https://[2001:db8::1]:8443/app.js",
+    )
+    for target in (
+        "example.com:99999",
+        "example.com:-1",
+        "example.com:0",
+        "[2001:db8::1]:99999",
+        "2001:db8::1:99999",
+    ):
+        for node_url in nodes:
+            assert not url_matches_affected(node_url, [target]), (node_url, target)
+    assert url_matches_affected("https://example.com:8443/app.js", ["example.com:8443"])
+    assert not url_matches_affected("https://example.com/app.js", ["example.com:8443"])
+    assert url_matches_affected("https://example.com/app.js", ["example.com:443"])
+    assert url_matches_affected("https://[2001:db8::1]:8443/app.js", ["[2001:db8::1]:8443"])
+    assert url_matches_affected("https://[2001:db8::1]/app.js", ["[2001:db8::1]"])
+    assert url_matches_affected("https://[2001:db8::1]:8443/app.js", ["2001:db8::1:8443"])
+    assert url_matches_affected("https://[2001:db8::1]/app.js", ["2001:db8::1"])
+
+
+def test_url_matches_affected_bare_ipv6_hex_final_group_is_host_only():
+    for target, host in (
+        ("2001:db8::1:abcd", "2001:db8::1:abcd"),
+        ("::1:abcd", "::1:abcd"),
+    ):
+        assert url_matches_affected(f"https://[{host}]/app.js", [target])
+        assert url_matches_affected(f"https://[{host}]:8443/app.js", [target])
+    for node_url in (
+        "https://[2001:db8::1]/app.js",
+        "https://[2001:db8::1]:8443/app.js",
+        "https://[2001:db8::1]:8080/app.js",
+    ):
+        assert not url_matches_affected(node_url, ["2001:db8::1:99999"])
+    assert url_matches_affected("https://[2001:db8::1]:8080/app.js", ["2001:db8::1:8080"])
+    assert not url_matches_affected("https://[2001:db8::1]/app.js", ["2001:db8::1:8080"])
+    assert not url_matches_affected("https://[2001:db8::1]:8443/app.js", ["2001:db8::1:8080"])
+
+
+def test_invalid_explicit_port_targets_match_neither_response_nor_navigation_rules():
+    for target in ("example.com:99999", "example.com:-1", "example.com:0"):
+        left, right = _response_pair("https://example.com:8443/elsewhere.js")
+        right["affected_urls"] = [target]
+        assert not _has_response(left, right), target
+        left, right = _navigation_pair("https://example.com:8443/start", "https://example.com:8443/page")
+        left["affected_urls"] = right["affected_urls"] = [target]
+        assert not _has_navigation(left, right), target
+    left, right = _response_pair("https://[2001:db8::1]:8443/app.js")
+    for target in ("[2001:db8::1]:99999", "2001:db8::1:99999"):
+        right["affected_urls"] = [target]
+        assert not _has_response(left, right), target
 
 
 def test_protection_and_journey_links_remain_hypotheses():
