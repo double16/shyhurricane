@@ -314,6 +314,26 @@ def test_generator_config_from_env_args_defaults_check_and_describe(monkeypatch)
                            ollama_host="ollama:11434").describe() == "Ollama llama at ollama:11434"
 
 
+@pytest.mark.parametrize("raw", ["0.7", "0", "2.5"])
+def test_generator_config_from_env_parses_temperature(monkeypatch, raw):
+    monkeypatch.setenv("TEMPERATURE", raw)
+    assert GeneratorConfig.from_env().temperature == float(raw)
+
+
+def test_generator_config_from_env_defaults_temperature_when_unset(monkeypatch):
+    monkeypatch.delenv("TEMPERATURE", raising=False)
+    assert GeneratorConfig.from_env().temperature == generator_config.TEMPERATURE_DEFAULT
+
+
+@pytest.mark.parametrize("raw", ["abc", "", "0.7.1"])
+def test_generator_config_from_env_rejects_invalid_temperature(monkeypatch, raw):
+    monkeypatch.setenv("TEMPERATURE", raw)
+    with pytest.raises(ValueError, match=r"TEMPERATURE must be a number") as excinfo:
+        GeneratorConfig.from_env()
+    assert f"got {raw!r}" in str(excinfo.value)
+    assert "could not convert string to float" not in str(excinfo.value)
+
+
 def test_generator_config_supports_litellm(monkeypatch):
     monkeypatch.setenv("LITELLM_MODEL", "openai/gpt-4.1-mini")
     monkeypatch.setenv("LITELLM_API_BASE", "https://litellm.example/v1")

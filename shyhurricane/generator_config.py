@@ -154,6 +154,11 @@ class GeneratorConfig(BaseModel):
 
     @staticmethod
     def from_env():
+        raw_temperature = os.environ.get("TEMPERATURE", str(TEMPERATURE_DEFAULT))
+        try:
+            temperature = float(raw_temperature)
+        except ValueError as error:
+            raise ValueError(f"TEMPERATURE must be a number, got {raw_temperature!r}") from error
         generator_config = GeneratorConfig(
             ollama_host=os.environ.get("OLLAMA_HOST", None),
             ollama_model=os.environ.get("OLLAMA_MODEL", None),
@@ -163,7 +168,7 @@ class GeneratorConfig(BaseModel):
             litellm_api_base=os.environ.get("LITELLM_API_BASE", None),
             litellm_api_key=os.environ.get("LITELLM_API_KEY", None),
             bedrock_model=os.environ.get("BEDROCK_MODEL", None),
-            temperature=float(os.environ.get("TEMPERATURE", str(TEMPERATURE_DEFAULT))),
+            temperature=temperature,
         )
         return generator_config
 
