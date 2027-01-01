@@ -56,9 +56,14 @@ class InventoryCleanup:
                     "AND g.id>$after RETURN g.id AS id ORDER BY g.id LIMIT 100",
                     timeout=remaining(),
                 ), before=time.time() - 300, after=self.candidate_after))
-            self.candidate_after = candidates[-1]["id"] if len(candidates) == 100 else ""
             count("candidates", len(candidates))
             generation = None
+            # Advance the cursor only past consecutive candidates whose marking
+            # transaction returned a row. The first ineligible or transiently
+            # failing candidate blocks advancement, so the next pass retries
+            # it instead of skipping it until a page drops below 100.
+            cursor = self.candidate_after
+            blocked = False
             for candidate in candidates:
                 if time.monotonic() >= deadline:
                     return True
@@ -87,8 +92,13 @@ class InventoryCleanup:
                             raise
                         row = None
                 if row:
+                    if not blocked:
+                        cursor = candidate["id"]
                     generation = row["id"]
                     break
+                blocked = True
+            if not candidates:
+                self.candidate_after = ""
             if generation is not None:
                 for label in ("relationships", "GraphInventoryFact", "GraphInventoryScope", "GraphInventoryMembership", "GraphInventoryContext", "GraphInventoryStatus", "GraphInventoryBatch"):
                     if deadline is not None and time.monotonic() >= deadline:
@@ -117,6 +127,10 @@ class InventoryCleanup:
                     "SET g.state='cleaned',g.cleaned_at=timestamp()/1000.0", timeout=remaining()),
                     generation=generation,
                 ).consume()
+                # Only commit the cursor once the generation is cleaned: the
+                # deletion-loop early returns above leave it unchanged so the
+                # in-progress generation is retried on the next pass.
+                self.candidate_after = cursor
             # A remote tombstone must exist before local obligations/artifact pins are released.
             with closing(sqlite3.connect(self.database, timeout=0.05)) as connection:
                 rows = connection.execute(

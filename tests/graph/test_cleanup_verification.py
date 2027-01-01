@@ -5,8 +5,8 @@ Requires dedicated instances (see CONTRIBUTING.md):
   GRAPH_INVENTORY_TEST_URI=bolt://127.0.0.1:17688
 
 a7j verifies that publication cleanup stage 2 preserves relationships owned
-by other publications. c22 is a characterization test: it documents that a
-single cleanup pass advances the candidate cursor past an ineligible candidate.
+by other publications. c22 verifies that a cleanup pass does not advance the
+candidate cursor past an ineligible candidate, so the next pass retries it.
 """
 
 import os
@@ -111,8 +111,8 @@ def test_cleanup_stage2_preserves_foreign_owned_relationship(neo4j):
     assert _remaining_relationships(neo4j, "cleanup-verif-foreign-rel") != []
 
 
-def test_inventory_cleanup_cursor_advances_past_ineligible_candidate(tmp_path, inventory_database):
-    """c22 characterization: one pass of 100 candidates moves the cursor past an ineligible first candidate."""
+def test_inventory_cleanup_cursor_does_not_advance_past_ineligible_candidate(tmp_path, inventory_database):
+    """c22: a pass of 100 candidates must not move the cursor past an ineligible first candidate."""
     with inventory_database.connect().session() as session:
         initialize(session)
         session.run(
@@ -131,11 +131,23 @@ def test_inventory_cleanup_cursor_advances_past_ineligible_candidate(tmp_path, i
         )
     cleanup = InventoryCleanup(inventory_database, path)
     cleanup.step(deadline=time.monotonic() + 30)
-    # The ineligible first candidate was skipped, but the cursor still advanced to the page end.
-    assert cleanup.candidate_after == "cleanup-verif-gen-099"
+    # The ineligible first candidate blocks cursor advancement, even though a
+    # later candidate was cleaned in the same pass.
+    assert cleanup.candidate_after == ""
     with inventory_database.connect().session() as session:
         state = session.run(
             "MATCH (g:GraphInventoryGeneration {id:$id}) RETURN g.state AS state",
             id="cleanup-verif-gen-000",
         ).single()["state"]
-    assert state == "retired"
+        assert state == "retired"
+        # Make the first candidate eligible; the next pass must retry it
+        # before cleaning any later candidate.
+        session.run("MATCH (u:GraphInventoryUnit {id:'cleanup-verif-unit-000'}) DELETE u").consume()
+    cleanup.step(deadline=time.monotonic() + 30)
+    assert cleanup.candidate_after == "cleanup-verif-gen-000"
+    with inventory_database.connect().session() as session:
+        state = session.run(
+            "MATCH (g:GraphInventoryGeneration {id:$id}) RETURN g.state AS state",
+            id="cleanup-verif-gen-000",
+        ).single()["state"]
+    assert state == "cleaned"
