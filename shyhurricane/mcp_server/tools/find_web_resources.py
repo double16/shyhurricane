@@ -146,11 +146,19 @@ async def _find_web_resources_by_url(ctx: Context, query: str, limit: int = 100)
 
 
 async def _find_web_resources_by_netloc(ctx: Context, query: str, limit: int = 100) -> Optional[List[HttpResource]]:
-    hostname, port = query_to_netloc(query)
-    if hostname is None or port is None or not filter_hosts_and_addresses([hostname]):
+    try:
+        target = parse_target_info(query)
+    except ValueError:
+        return None
+    if not target.netloc or target.port is None or not filter_hosts_and_addresses([target.host]):
         return None
     server_ctx = await get_server_context()
-    filters = _direct_scope("meta.netloc", qm.MatchValue(value=query))
+    if target.netloc.startswith("["):
+        # Records indexed before IPv6 netlocs were bracketed store the bare form.
+        match = qm.MatchAny(any=[target.netloc, f"{target.host}:{target.port}"])
+    else:
+        match = qm.MatchValue(value=target.netloc)
+    filters = _direct_scope("meta.netloc", match)
     return await _direct_resources(server_ctx, [(filters, lambda meta: True)], limit)
 
 

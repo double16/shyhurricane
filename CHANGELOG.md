@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Normalize netloc queries before matching indexed resources, so case, leading-zero port, and unbracketed IPv6 variants match canonical netlocs.
 - Set the managed Neo4j initial password before first start, and rotate the password when `NEO4J_PASSWORD` changes on an existing store.
 - Recover stale guardian records when the guardian dies on the same boot instead of requiring manual deletion of `runtime.json`.
 - Match IP-literal graph scopes only against the exact IP address, instead of also matching hostnames ending in the literal.

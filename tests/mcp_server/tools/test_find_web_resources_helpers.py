@@ -139,6 +139,57 @@ async def test_find_web_resources_by_netloc_rejects_invalid_queries(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("query,expected", [
+    ("EXAMPLE.COM:80", "example.com:80"),
+    ("example.com:080", "example.com:80"),
+    ("example.com:80", "example.com:80"),
+    ("127.0.0.1:8080", "127.0.0.1:8080"),
+])
+async def test_find_web_resources_by_netloc_normalizes_query(monkeypatch, query, expected):
+    doc = make_doc("netloc", "https://example.com/", netloc=expected)
+    store = AsyncStore([[doc]])
+    patch_server_context(monkeypatch, ServerContext(store))
+
+    result = await resources._find_web_resources_by_netloc(None, query, limit=10)
+
+    assert [item.url for item in result] == ["https://example.com/"]
+    assert store.filters[0].must[1].key == "meta.netloc"
+    assert isinstance(store.filters[0].must[1].match, qm.MatchValue)
+    assert store.filters[0].must[1].match.value == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,canonical,legacy", [
+    ("::1:8080", "[::1]:8080", "::1:8080"),
+    ("[::1]:8080", "[::1]:8080", "::1:8080"),
+    ("http://[::1]:8080/", "[::1]:8080", "::1:8080"),
+    ("2001:db8::1:8443", "[2001:db8::1]:8443", "2001:db8::1:8443"),
+    ("[2001:db8::1]:8443", "[2001:db8::1]:8443", "2001:db8::1:8443"),
+])
+async def test_find_web_resources_by_netloc_ipv6_matches_bracketed_and_legacy(monkeypatch, query, canonical, legacy):
+    doc = make_doc("netloc", "http://[::1]:8080/", netloc=canonical)
+    store = AsyncStore([[doc]])
+    patch_server_context(monkeypatch, ServerContext(store))
+
+    result = await resources._find_web_resources_by_netloc(None, query, limit=10)
+
+    assert [item.url for item in result] == ["http://[::1]:8080/"]
+    assert store.filters[0].must[1].key == "meta.netloc"
+    assert isinstance(store.filters[0].must[1].match, qm.MatchAny)
+    assert store.filters[0].must[1].match.any == [canonical, legacy]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["example.com", "not a host", "example.com:notaport", ""])
+async def test_find_web_resources_by_netloc_rejects_non_netloc_queries(monkeypatch, query):
+    store = AsyncStore([])
+    patch_server_context(monkeypatch, ServerContext(store))
+
+    assert await resources._find_web_resources_by_netloc(None, query, limit=10) is None
+    assert store.filters == []
+
+
+@pytest.mark.asyncio
 async def test_find_web_resources_exact_queries_return_none_when_store_is_empty(monkeypatch):
     store = AsyncStore([[], [], [], []])
     patch_server_context(monkeypatch, ServerContext(store))
