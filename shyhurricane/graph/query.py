@@ -1,5 +1,6 @@
 """Bounded, deterministic semantic queries; no user-supplied Cypher."""
 
+import ipaddress
 import json
 import logging
 import sqlite3
@@ -32,11 +33,23 @@ def scope_predicate(scope: str):
     if not explicit and parsed.path not in {"", "/"}:
         raise ValueError("Use an HTTP(S) URL when scope includes a path prefix")
     port = parsed.port
+    try:
+        scope_ip = ipaddress.ip_address(parsed.hostname)
+    except ValueError:
+        scope_ip = None
 
     def contains(url):
         candidate = urlsplit(url)
         host = candidate.hostname or ""
-        matched = host == parsed.hostname or (not explicit and host.endswith(f".{parsed.hostname}"))
+        if scope_ip is not None:
+            try:
+                matched = ipaddress.ip_address(host) == scope_ip
+            except ValueError:
+                matched = False
+            if not matched:
+                return False
+        else:
+            matched = host == parsed.hostname or (not explicit and host.endswith(f".{parsed.hostname}"))
         candidate_port = candidate.port or (443 if candidate.scheme in {"https", "wss"} else 80)
         if port is not None and candidate_port != port:
             return False
