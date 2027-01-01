@@ -155,6 +155,7 @@
   including when it is zero or outside the top five collections.
 - Skip duplicate finding points returned by a live Qdrant scroll instead of aborting the ingestion export.
 - Return `http://hostname` for port-less recommended URLs instead of raising a `TypeError`.
+- Reject port 0 in bare `host:0` targets, matching URL-form targets.
 
 ## 0.2.0
 

@@ -506,7 +506,7 @@ def query_to_netloc(query: str) -> Tuple[str | None, int | None]:
                         query = None
                     else:
                         port = int(port_str)
-                        if port < 0 or port > 65535:
+                        if port <= 0 or port > 65535:
                             port = None
                 except (ValueError, ValidationError):
                     query = None

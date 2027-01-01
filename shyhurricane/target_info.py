@@ -81,6 +81,32 @@ class TargetInfo(BaseModel):
         )
 
 
+def _has_explicit_zero_port(target: str) -> bool:
+    """Return True when a trailing decimal zero is an explicit port, not a host group.
+
+    A trailing ``:0`` is a port when the part before it is a hostname or IPv4
+    address, a bracketed IPv6 literal, or a valid unbracketed IPv6 prefix
+    (mirroring the legacy ``host:port`` split). A bare IPv6 address whose
+    prefix before the final group is not itself a valid address, such as
+    ``1:2:3:4:5:6:7:0``, is a host, not a host with a zero port.
+    """
+    host_part, sep, port_part = target.rpartition(":")
+    if not sep or not port_part.isdigit() or int(port_part) != 0 or not host_part:
+        return False
+    if host_part.startswith("[") and host_part.endswith("]"):
+        try:
+            ipaddress.ip_address(host_part[1:-1])
+            return True
+        except ValueError:
+            return False
+    try:
+        if isinstance(ipaddress.ip_address(host_part), ipaddress.IPv6Address):
+            return True
+    except ValueError:
+        pass
+    return ":" not in host_part
+
+
 def parse_target_info(target: str) -> TargetInfo:
     """
     Parse a target info string. Maybe a URL, host, host:port, or domain.
@@ -99,6 +125,12 @@ def parse_target_info(target: str) -> TargetInfo:
                 )
     except ValueError:
         pass
+
+    # Reject an explicit zero port here, before the bare-IP fallback below
+    # could re-accept a form such as "::1:0" as a host. query_to_netloc
+    # stays host-scoped for port 0 so inventory queries are not widened.
+    if _has_explicit_zero_port(target):
+        raise ValueError()
 
     if target.startswith("[") and target.endswith("]"):
         try:

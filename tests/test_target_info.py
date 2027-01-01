@@ -3,7 +3,7 @@ import unittest
 import pytest
 
 from shyhurricane.target_info import TargetInfo, parse_target_info, filter_targets_query
-from shyhurricane.utils import query_to_netloc
+from shyhurricane.utils import query_to_netloc, urlparse_ext
 
 
 class TestTargetInfo(unittest.TestCase):
@@ -127,7 +127,11 @@ class TestTargetInfo(unittest.TestCase):
         self.assertIsNone(changed.netloc)
 
     def test_invalid_targets_raise(self):
-        for target in ["http://", "[::1", "[::1]:notaport", "[::1]:", "[not-ip]", "example.com:notaport", "not a host", ""]:
+        for target in [
+            "http://", "[::1", "[::1]:notaport", "[::1]:", "[not-ip]", "example.com:notaport", "not a host", "",
+            "example.com:0", "example.com:00", "[::1]:0", "127.0.0.1:0", "::1:0", "2001:db8::1:0",
+            "http://example.com:0/", "http://example.com:65536/", "http://example.com:-1/",
+        ]:
             with self.subTest(target=target):
                 with self.assertRaises(ValueError):
                     parse_target_info(target)
@@ -156,4 +160,64 @@ class TestTargetInfo(unittest.TestCase):
     ],
 )
 def test_query_to_netloc(raw, expected):
+    assert query_to_netloc(raw) == expected
+
+
+@pytest.mark.parametrize("port", [1, 443, 8443, 65535])
+def test_valid_explicit_ports_agree_across_forms(port):
+    parsed = urlparse_ext(f"http://example.com:{port}/")
+    assert parsed.port == port
+    assert parsed.netloc == f"example.com:{port}"
+
+    info = parse_target_info(f"example.com:{port}")
+    assert info.host == "example.com"
+    assert info.port == port
+    assert info.netloc == f"example.com:{port}"
+    assert query_to_netloc(f"example.com:{port}") == ("example.com", port)
+
+
+@pytest.mark.parametrize("port", [0, 65536, -1])
+def test_urlparse_ext_rejects_invalid_ports(port):
+    with pytest.raises(ValueError):
+        urlparse_ext(f"http://example.com:{port}/")
+
+
+def test_port_zero_rejected_by_parse_target_info_but_host_scoped_in_query_to_netloc():
+    with pytest.raises(ValueError):
+        urlparse_ext("http://example.com:0/")
+    for target in ["example.com:0", "[::1]:0", "::1:0"]:
+        with pytest.raises(ValueError):
+            parse_target_info(target)
+    # query_to_netloc stays host-scoped, like negative/>65535 ports, so
+    # inventory callers do not widen to a wildcard (None, None) query.
+    assert query_to_netloc("example.com:0") == ("example.com", None)
+    assert query_to_netloc("example.com:00") == ("example.com", None)
+    assert query_to_netloc("[::1]:0") == ("::1", None)
+    assert query_to_netloc("::1:0") == ("::1", None)
+
+
+def test_valid_bare_ipv6_not_rejected_as_zero_port():
+    assert parse_target_info("::1").host == "::1"
+    assert parse_target_info("::1").port is None
+    info = parse_target_info("2001:db8::1:abcd")
+    assert info.host == "2001:db8::1:abcd"
+    assert info.port is None
+    info = parse_target_info("::1:8080")
+    assert info.host == "::1"
+    assert info.port == 8080
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("example.com:0", ("example.com", None)),
+        ("example.com:00", ("example.com", None)),
+        ("[::1]:0", ("::1", None)),
+        ("127.0.0.1:0", ("127.0.0.1", None)),
+        ("example.com:-1", ("example.com", None)),
+        ("example.com:65536", ("example.com", None)),
+        ("example.com:notaport", (None, None)),
+    ],
+)
+def test_query_to_netloc_invalid_ports_are_host_scoped(raw, expected):
     assert query_to_netloc(raw) == expected
