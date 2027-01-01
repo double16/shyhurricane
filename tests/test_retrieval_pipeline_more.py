@@ -322,6 +322,86 @@ def test_expansion_static_assets_and_target_replacement(expansion_factory, monke
     assert [call.args[0]["builder"]["number"] for call in pipeline.run.call_args_list] == [3, 3]
 
 
+def _static_expansion(expansion_factory, monkeypatch, tmp_path, queries, targets):
+    asset_dir = tmp_path / "assets" / "query"
+    asset_dir.mkdir(parents=True)
+    lines = ["queries:"] + [f"  - {json.dumps(query)}" for query in queries]
+    (asset_dir / "xss_nl.yaml").write_text("\n".join(lines) + "\n")
+    monkeypatch.setattr(rp, "__file__", str(tmp_path / "retrieval_pipeline.py"))
+    expander, _, _ = expansion_factory([[], []], prompt="{{ query }} {{ number }}", include_original_query=False)
+    return expander.run("original", targets=targets, vuln_types=["xss"])["queries"]
+
+
+@pytest.mark.parametrize(
+    ("query", "targets", "expected"),
+    [
+        ("example.com and {NETLOC}", ["target.local"], ["target.local and target.local"]),
+        (
+            "example.com/{NETLOC}",
+            ["target.local", "example.com"],
+            ["target.local/target.local", "example.com/example.com"],
+        ),
+        (
+            "example.com example.com {NETLOC} {NETLOC}",
+            ["target.local"],
+            ["target.local target.local target.local target.local"],
+        ),
+        (
+            "example.com/path",
+            ["target.local", "target.local:8000"],
+            ["target.local/path", "target.local:8000/path"],
+        ),
+        (
+            "{NETLOC}/api",
+            ["target.local", "target.local:8000"],
+            ["target.local/api", "target.local:8000/api"],
+        ),
+        ("unscoped", ["target.local", "target.local:8000"], ["unscoped"]),
+    ],
+)
+def test_expansion_target_substitution_replaces_all_placeholders(
+    expansion_factory, monkeypatch, tmp_path, query, targets, expected
+):
+    result = _static_expansion(expansion_factory, monkeypatch, tmp_path, [query], targets)
+
+    assert result == expected
+    assert len(result) == len(set(result))
+    assert all("{NETLOC}" not in item for item in result)
+    # "example.com" may remain only when it is itself the target; the exact
+    # expected list above pins that case.
+
+
+def test_expansion_target_substitution_mixed_placeholders(expansion_factory, monkeypatch, tmp_path):
+    result = _static_expansion(
+        expansion_factory,
+        monkeypatch,
+        tmp_path,
+        ["example.com {NETLOC}", "example.com", "{NETLOC}", "unscoped"],
+        ["target.local", "target.local:8000"],
+    )
+
+    assert set(result) == {
+        "target.local target.local",
+        "target.local:8000 target.local:8000",
+        "target.local",
+        "target.local:8000",
+        "unscoped",
+    }
+    # One variant per target for each placeholder-bearing query, plus one unscoped query.
+    assert len(result) == 7
+    assert all("example.com" not in item and "{NETLOC}" not in item for item in result)
+
+
+def test_expansion_target_substitution_without_targets_leaves_placeholders(
+    expansion_factory, monkeypatch, tmp_path
+):
+    result = _static_expansion(
+        expansion_factory, monkeypatch, tmp_path, ["example.com and {NETLOC}"], []
+    )
+
+    assert result == ["example.com and {NETLOC}"]
+
+
 @pytest.mark.parametrize("asset", ['queries: [1]', 'queries: ['])
 def test_expansion_rejects_invalid_static_assets(expansion_factory, monkeypatch, tmp_path, asset):
     asset_dir = tmp_path / "assets" / "query"
