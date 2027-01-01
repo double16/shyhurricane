@@ -1139,7 +1139,11 @@ async def test_search_threaded_progress_after_nested_scan(monkeypatch, caplog, n
         (3, None, "Searching for example.com"),
     ]
     if notification_fails:
-        assert "Error reporting progress: notification failed" in caplog.text
+        # ProgressReporter.report() now swallows send failures itself and
+        # logs "Failed to send progress" (cyp); the threaded callback's
+        # fallback log is no longer reached.
+        assert "Failed to send progress" in caplog.text
+        assert "notification failed" in caplog.text
         assert len(ctx.progress) == 3
     else:
         assert ctx.progress[3] == (4, None, "Querying content")
