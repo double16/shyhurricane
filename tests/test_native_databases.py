@@ -564,7 +564,9 @@ def test_recovery_verifies_stale_guardian(monkeypatch, tmp_path, identity, previ
 
     launch = MagicMock(side_effect=spawn)
     monkeypatch.setattr(native.subprocess, "Popen", launch)
-    if previous_boot:
+    # A dead guardian is stale on any boot; a live but unverifiable one
+    # may only be cleared when its record predates the current boot.
+    if previous_boot or identity == "missing":
         assert native.recover_database(tmp_path, "qdrant", native.threading.Event()) == (
             replacement, "127.0.0.1:6333", True,
         )
@@ -576,6 +578,82 @@ def test_recovery_verifies_stale_guardian(monkeypatch, tmp_path, identity, previ
         rpc.assert_not_called()
         install.assert_not_called()
         launch.assert_not_called()
+
+
+@pytest.mark.parametrize("created", [150, 9999999999])
+def test_recover_guardian_record_dead_guardian_same_boot(monkeypatch, tmp_path, created):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    path.write_text(json.dumps({"version": 1, "directory": str(directory), "pid": 42, "created": created}))
+    monkeypatch.setattr(native.psutil, "Process", MagicMock(side_effect=native.psutil.NoSuchProcess(42)))
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 100)
+    command = ["/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant"]
+    assert native.recover_guardian_record(path, command) is None
+    assert not path.exists()
+
+
+def test_recover_guardian_record_dead_guardian_during_identity_check(monkeypatch, tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    path.write_text(json.dumps({"version": 1, "directory": str(directory), "pid": 42, "created": 150}))
+    process = MagicMock()
+    process.create_time.side_effect = native.psutil.NoSuchProcess(42)
+    monkeypatch.setattr(native.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 100)
+    command = ["/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "qdrant"]
+    assert native.recover_guardian_record(path, command) is None
+    assert not path.exists()
+
+
+def test_recovery_dead_guardian_same_boot_starts_fresh_guardian(monkeypatch, tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    original = {"version": 1, "directory": str(directory), "pid": 42, "created": 150}
+    replacement = {**original, "pid": 44, "created": 789}
+    path.write_text(json.dumps(original))
+    monkeypatch.setattr(native.psutil, "Process", MagicMock(side_effect=native.psutil.NoSuchProcess(42)))
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 100)
+    monkeypatch.setattr(native, "install", MagicMock())
+    rpc = MagicMock(return_value={"endpoint": "127.0.0.1:6333"})
+    monkeypatch.setattr(native, "guardian_request", rpc)
+
+    def spawn(command, **kwargs):
+        assert not path.exists()
+        path.write_text(json.dumps(replacement))
+        return MagicMock(pid=44, poll=MagicMock(return_value=None))
+
+    monkeypatch.setattr(native.subprocess, "Popen", MagicMock(side_effect=spawn))
+    assert native.recover_database(tmp_path, "qdrant", native.threading.Event()) == (
+        replacement, "127.0.0.1:6333", True,
+    )
+    rpc.assert_called_once_with(replacement, "status")
+
+
+def test_recovery_refuses_live_guardian_same_boot(monkeypatch, tmp_path):
+    directory = tmp_path / "databases" / "qdrant"
+    directory.mkdir(parents=True)
+    path = directory / "runtime.json"
+    original = {"version": 1, "directory": str(directory), "pid": 42, "created": 150}
+    path.write_text(json.dumps(original))
+    process = MagicMock()
+    process.create_time.return_value = 150
+    process.cmdline.return_value = [
+        "/old/python", "-m", "shyhurricane.native_databases", "--guardian", str(tmp_path), "neo4j",
+    ]
+    monkeypatch.setattr(native.psutil, "Process", lambda pid: process)
+    monkeypatch.setattr(native.psutil, "boot_time", lambda: 100)
+    install = MagicMock()
+    launch = MagicMock()
+    monkeypatch.setattr(native, "install", install)
+    monkeypatch.setattr(native.subprocess, "Popen", launch)
+    with pytest.raises(RuntimeError, match="Cannot verify qdrant guardian"):
+        native.recover_database(tmp_path, "qdrant", native.threading.Event())
+    assert json.loads(path.read_text()) == original
+    install.assert_not_called()
+    launch.assert_not_called()
 
 
 @pytest.mark.parametrize("race", ["locked", "changed", "removed"])

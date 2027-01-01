@@ -462,6 +462,7 @@ def recover_guardian_record(path, command):
     if type(pid) is not int or pid <= 0 or type(created) not in (int, float) or not 0 < created < float("inf"):
         raise ValueError("Invalid guardian process identity")
 
+    dead = False
     try:
         process = psutil.Process(pid)
         if process.create_time() != created:
@@ -469,10 +470,22 @@ def recover_guardian_record(path, command):
         # A surviving guardian can still use the interpreter from before an upgrade.
         if process.cmdline()[1:] != command[1:]:
             raise ValueError("Guardian process command line does not match")
+    except psutil.NoSuchProcess:
+        # The guardian process is dead, so the record is stale regardless
+        # of `created` (including a future timestamp from clock skew).
+        # On the same boot a database child can outlive its guardian, but
+        # the record itself can never belong to a live guardian; clearing
+        # it lets recover_database start a fresh guardian.
+        dead = True
     except (psutil.Error, ValueError):
-        # On the same boot a database child can outlive its guardian.
+        # A process exists but its identity cannot be verified (or the pid
+        # was reused). Only a record from a previous boot can be cleared
+        # unconditionally: no process from that boot can still be running.
+        # On the same boot, refuse rather than clear a live guardian's record.
         if created >= psutil.boot_time():
             raise
+        dead = True
+    if dead:
         with portalocker.Lock(path.with_name("guardian.lock"), timeout=0, fail_when_locked=True):
             try:
                 current = path.read_text(encoding="utf-8")
@@ -481,7 +494,7 @@ def recover_guardian_record(path, command):
             if current != contents:
                 raise ValueError("Guardian record changed during recovery")
             path.unlink()
-        logger.info("Removed stale database guardian record from a previous boot at %s", path)
+        logger.info("Removed stale database guardian record at %s", path)
         return None
     return record
 
