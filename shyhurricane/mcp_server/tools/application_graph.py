@@ -185,7 +185,19 @@ async def query(ctx, tool, operation, scope, **arguments):
         result = await execute_graph(ctx, server.graph_store, operation, scope, artifact_db=server.db, **arguments)
         if result is not None:
             return {**result, "indexing": indexing.model_dump()}
-        return {"indexing": indexing.model_dump()} if indexing.potentially_incomplete else None
+        # execute_graph may return None (no result). Callers unpack the return
+        # value into GraphResult, so never return None or an indexing-only dict:
+        # return a well-formed empty result instead, preserving the indexing
+        # status so potentially-incomplete absence is not read as a confirmed miss.
+        empty = {
+            "results": [],
+            "instructions": "No results were returned by the graph query. Absence is not proof; "
+            "inspect indexing status before drawing conclusions.",
+            "indexing": indexing.model_dump(),
+        }
+        if indexing.potentially_incomplete:
+            empty["analysis_gaps"] = ["Graph query returned no result while indexing was potentially incomplete"]
+        return empty
     except ValueError as error:
         raise ToolError(str(error)) from error
     except Exception as error:

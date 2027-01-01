@@ -492,6 +492,61 @@ async def test_graph_query_waits_before_read_and_preserves_incomplete_results(mo
     result = await tools.query(None, "test", "elements", "example.com")
     assert order == ["wait", "query"]
     assert result["indexing"]["status"] == "timed_out"
+    # The indexing-only shape previously returned here cannot unpack into GraphResult.
+    assert tools.GraphResult(**result).results == []
+
+
+@pytest.mark.parametrize("potentially_incomplete", [False, True])
+async def test_query_none_result_returns_empty_graph_result(monkeypatch, potentially_incomplete):
+    server = SimpleNamespace(db=None, graph_store=object())
+    wait = AsyncMock(
+        return_value=IndexingStatus(
+            status="timed_out" if potentially_incomplete else "complete",
+            potentially_incomplete=potentially_incomplete,
+        )
+    )
+    execute = AsyncMock(return_value=None)
+    monkeypatch.setattr(tools, "get_server_context", AsyncMock(return_value=server))
+    monkeypatch.setattr(tools, "log_tool_history", AsyncMock())
+    monkeypatch.setattr(tools, "wait_for_indexing", wait)
+    monkeypatch.setattr(tools, "execute_graph", execute)
+    result = await tools.query(None, "test", "elements", "example.com")
+    assert result["results"] == []
+    assert result["instructions"]
+    assert result["indexing"]["potentially_incomplete"] is potentially_incomplete
+    if potentially_incomplete:
+        assert result["analysis_gaps"]
+    else:
+        assert "analysis_gaps" not in result
+    # Previously TypeError (complete) / ValidationError (incomplete) at callers.
+    model = tools.GraphResult(**result)
+    assert model.results == []
+    assert model.indexing.potentially_incomplete is potentially_incomplete
+    execute.assert_awaited_once()
+
+
+async def test_query_none_result_does_not_crash_graph_tool_caller(monkeypatch):
+    server = SimpleNamespace(db=None, graph_store=object())
+    monkeypatch.setattr(tools, "get_server_context", AsyncMock(return_value=server))
+    monkeypatch.setattr(tools, "log_tool_history", AsyncMock())
+    monkeypatch.setattr(tools, "wait_for_indexing", AsyncMock(return_value=IndexingStatus(status="complete")))
+    monkeypatch.setattr(tools, "execute_graph", AsyncMock(return_value=None))
+    result = await tools.find_application_elements.__wrapped__(None, scope="example.com")
+    assert result.results == []
+    assert result.indexing.potentially_incomplete is False
+
+
+async def test_query_preserves_real_execute_graph_result(monkeypatch):
+    server = SimpleNamespace(db=None, graph_store=object())
+    indexing = IndexingStatus(status="complete")
+    payload = {"results": [{"id": "one"}], "instructions": "real", "coverage": {"discovery": "complete"}}
+    monkeypatch.setattr(tools, "get_server_context", AsyncMock(return_value=server))
+    monkeypatch.setattr(tools, "log_tool_history", AsyncMock())
+    monkeypatch.setattr(tools, "wait_for_indexing", AsyncMock(return_value=indexing))
+    monkeypatch.setattr(tools, "execute_graph", AsyncMock(return_value=payload))
+    result = await tools.query(None, "test", "elements", "example.com")
+    assert result == {**payload, "indexing": indexing.model_dump()}
+    assert tools.GraphResult(**result).results == [{"id": "one"}]
 
 
 @pytest.mark.parametrize(
