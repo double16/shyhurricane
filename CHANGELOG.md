@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Return `None` instead of crashing on malformed `web://` URIs in `fetch_web_resource_content`.
 - Raise a single `ValueError` naming the input from `coerce_to_list` on malformed JSON-array or comma-separated values instead of leaking raw parse errors.
 - Bound graph cache-lease waits and allow same-process re-entry, so a live holder no longer stalls workers for up to an hour.
 - Tolerate progress-report send failures (e.g. a disconnected client) instead of aborting the tool operation.

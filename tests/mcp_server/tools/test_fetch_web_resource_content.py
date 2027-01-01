@@ -184,3 +184,46 @@ async def test_opaque_uri_resolves_url_and_refreshes_after_wait(monkeypatch):
     result = await fetch.fetch_web_resource_content(None, "web://content/doc-1")
     assert result.contents.text == "new content"
     assert result.indexing.status == "complete"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["web://", "web://content", "web:///x", "web://content/", "web:///", ""])
+async def test_fetch_web_resource_content_returns_none_for_malformed_web_url(monkeypatch, url):
+    patch_server_context(monkeypatch, ServerContext({"content": AsyncStore([])}))
+    monkeypatch.setattr(fetch, "log_tool_history", noop)
+
+    assert await fetch.fetch_web_resource_content(None, url) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [None, 123, b"web://content/doc-1"])
+async def test_fetch_web_resource_content_returns_none_for_non_string_url(monkeypatch, url):
+    patch_server_context(monkeypatch, ServerContext({"content": AsyncStore([])}))
+    monkeypatch.setattr(fetch, "log_tool_history", noop)
+
+    assert await fetch.fetch_web_resource_content(None, url) is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_web_resource_content_preserves_web_scheme_in_http_doc_id(monkeypatch):
+    url = "https://example.com/web://thing"
+    doc = make_doc(content="nested", url=url)
+    store = AsyncStore([doc])
+    patch_server_context(monkeypatch, ServerContext({"content": store}))
+    monkeypatch.setattr(fetch, "log_tool_history", noop)
+
+    result = await fetch.fetch_web_resource_content(None, f"web://content/{url}")
+
+    assert result.contents.text == "nested"
+    assert store.sync_filters[0].must[1].match.value == url
+
+
+@pytest.mark.asyncio
+async def test_fetch_web_resource_content_preserves_web_scheme_in_opaque_doc_id(monkeypatch):
+    doc = make_doc(doc_id="web://doc-1", content="opaque")
+    patch_server_context(monkeypatch, ServerContext({"content": AsyncStore([doc])}))
+    monkeypatch.setattr(fetch, "log_tool_history", noop)
+
+    result = await fetch.fetch_web_resource_content(None, "web://content/web://doc-1")
+
+    assert result.contents.text == "opaque"
