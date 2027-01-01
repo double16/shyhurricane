@@ -267,8 +267,17 @@ class SearchPreparation:
 
 async def _determine_targets(ctx: Context, search: SearchPreparation, target_query: str):
     await report_progress(ctx, "Determining target(s)")
-    result = await search.server_ctx.website_context_pipeline.run_async({"builder": {"query": target_query}})
-    reply = result.get("llm", {}).get("replies", [""])[0]
+    try:
+        result = await search.server_ctx.website_context_pipeline.run_async({"builder": {"query": target_query}})
+        reply = result.get("llm", {}).get("replies", [""])[0]
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.warning(
+            "Website context pipeline failed (%s); falling back to explicit targets in query", error
+        )
+        search.targets.extend(filter_targets_query(target_query))
+        return
     if reply:
         try:
             data = json.loads(reply)

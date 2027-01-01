@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -1123,6 +1124,116 @@ async def test_target_detection_async_pipeline_allows_idle_progress(monkeypatch)
     assert updates[0] == "Determining target(s)"
     assert search.targets == ["example.com"]
     assert search.doc_types == ["javascript"]
+
+
+class FailingPipeline:
+    def __init__(self, error):
+        self.error = error
+        self.calls = []
+
+    async def run_async(self, data=None, include_outputs_from=None):
+        self.calls.append((data, include_outputs_from))
+        raise self.error
+
+
+def _search_with_pipeline(pipeline):
+    return resources.SearchPreparation(
+        "query", 10, None, SimpleNamespace(website_context_pipeline=pipeline),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    RuntimeError("ollama down"),
+    TimeoutError("pipeline timed out"),
+    ValueError("generator failed"),
+])
+async def test_determine_targets_falls_back_to_explicit_targets_when_pipeline_fails(
+        monkeypatch, caplog, error):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    pipeline = FailingPipeline(error)
+    search = _search_with_pipeline(pipeline)
+
+    with caplog.at_level(logging.WARNING, logger=resources.logger.name):
+        await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == ["https://example.com"]
+    assert search.doc_types == []
+    assert search.response_codes == []
+    assert len(pipeline.calls) == 1
+    assert "Website context pipeline failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_pipeline_failure_without_explicit_target_leaves_targets_empty(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    search = _search_with_pipeline(FailingPipeline(RuntimeError("ollama down")))
+
+    await resources._determine_targets(None, search, "unsafe eval calls")
+
+    assert search.targets == []
+    assert search.doc_types == []
+    assert search.response_codes == []
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_malformed_pipeline_result_falls_back(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    search = _search_with_pipeline(Pipeline({"llm": {"replies": []}}))
+
+    await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == ["https://example.com"]
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_uses_pipeline_reply_when_available(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    pipeline = Pipeline({"llm": {"replies": [
+        '{"target": ["https://example.com"], "content": ["javascript"], "response_codes": [403]}',
+    ]}})
+    search = _search_with_pipeline(pipeline)
+
+    await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == ["https://example.com"]
+    assert search.doc_types == ["javascript"]
+    assert search.response_codes == [403]
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_invalid_json_reply_leaves_targets_unchanged(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    search = _search_with_pipeline(Pipeline({"llm": {"replies": ["not json"]}}))
+
+    await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == []
+    assert search.doc_types == []
+    assert search.response_codes == []
+
+
+@pytest.mark.asyncio
+async def test_determine_targets_cancellation_propagates(monkeypatch):
+    monkeypatch.setattr(resources, "report_progress", noop)
+    search = _search_with_pipeline(FailingPipeline(asyncio.CancelledError()))
+
+    with pytest.raises(asyncio.CancelledError):
+        await resources._determine_targets(None, search, "find vulns on https://example.com")
+
+    assert search.targets == []
+
+
+@pytest.mark.asyncio
+async def test_low_power_predicate_search_does_not_call_failing_pipeline(predicate_context):
+    server_ctx, _ = predicate_context
+    server_ctx.low_power = True
+    server_ctx.website_context_pipeline = FailingPipeline(RuntimeError("ollama down"))
+
+    result = await resources.find_web_resources(ToolCtx(), "site:example.com unsafe calls")
+
+    assert result.instructions == resources.find_web_resources_instructions_low_power
+    assert server_ctx.website_context_pipeline.calls == []
 
 
 @pytest.mark.asyncio

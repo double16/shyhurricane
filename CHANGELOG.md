@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Fall back to explicit targets when the LLM website-context pipeline fails instead of aborting `find_web_resources`.
 - Accept Burp CSV plain-text header blocks with one or two headers, so minimal exchanges are no longer dropped.
 - Match investigation `response_to_sink` and `navigation` rules against host and host:port finding targets, not only full URLs.
 - Buffer non-blocking directory-busting output until a complete line is available, so partial JSON lines are no longer discarded.
