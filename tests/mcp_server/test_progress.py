@@ -33,19 +33,88 @@ async def test_nested_operations_share_counter_and_concurrent_requests_are_isola
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
-async def test_failed_request_discards_counter_and_propagates_error(failure):
-    ctx = SimpleNamespace(report_progress=AsyncMock(side_effect=failure))
+async def test_failed_report_does_not_fail_request(caplog):
+    ctx = SimpleNamespace(report_progress=AsyncMock(side_effect=RuntimeError("disconnected")))
 
     @progress_scope()
     async def request():
         await report_progress(ctx, "update")
 
-    with pytest.raises(failure):
+    await request()
+    assert "Failed to send progress" in caplog.text
+    ctx.report_progress.side_effect = None
+    await request()
+    assert [call.args[0] for call in ctx.report_progress.await_args_list] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_report_propagates_and_discards_counter():
+    ctx = SimpleNamespace(report_progress=AsyncMock(side_effect=asyncio.CancelledError))
+
+    @progress_scope()
+    async def request():
+        await report_progress(ctx, "update")
+
+    with pytest.raises(asyncio.CancelledError):
         await request()
     ctx.report_progress.side_effect = None
     await request()
     assert [call.args[0] for call in ctx.report_progress.await_args_list] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_report_success_sends_progress_unchanged(monkeypatch):
+    from shyhurricane.mcp_server import progress
+
+    clock = SimpleNamespace(now=5.0)
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    reporter = progress.ProgressReporter()
+    ctx = SimpleNamespace(report_progress=AsyncMock())
+
+    await reporter.report(ctx, "Found result")
+
+    ctx.report_progress.assert_awaited_once_with(1, message="Found result")
+    assert reporter.count == 1
+    assert reporter.last_progress == 5.0
+
+
+@pytest.mark.asyncio
+async def test_report_tolerates_send_failure_and_logs(monkeypatch, caplog):
+    from shyhurricane.mcp_server import progress
+
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    reporter = progress.ProgressReporter()
+    ctx = SimpleNamespace(report_progress=AsyncMock(side_effect=RuntimeError("disconnected")))
+
+    await reporter.report(ctx, "update")
+
+    assert "Failed to send progress" in caplog.text
+    assert reporter.count == 1
+    assert reporter.last_progress == 10.0
+    clock.now = 20.0
+    ctx.report_progress.side_effect = None
+    await reporter.report(ctx, "recovered")
+    assert [(call.args[0], call.kwargs["message"]) for call in ctx.report_progress.await_args_list] == [
+        (1, "update"), (2, "recovered")
+    ]
+    assert reporter.last_progress == 20.0
+
+
+@pytest.mark.asyncio
+async def test_report_propagates_cancellation(monkeypatch):
+    from shyhurricane.mcp_server import progress
+
+    clock = SimpleNamespace(now=7.0)
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    reporter = progress.ProgressReporter()
+    ctx = SimpleNamespace(report_progress=AsyncMock(side_effect=asyncio.CancelledError))
+
+    with pytest.raises(asyncio.CancelledError):
+        await reporter.report(ctx, "update")
+
+    assert reporter.count == 1
+    assert reporter.last_progress == 7.0
 
 
 @pytest.mark.asyncio

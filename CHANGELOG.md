@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Tolerate progress-report send failures (e.g. a disconnected client) instead of aborting the tool operation.
 - Retry ineligible or transiently failing inventory generations on the next cleanup pass instead of advancing past them.
 - Reject non-HTTP(S) and malformed URLs in `spider_website` and `directory_buster` before queueing, normalizing bare hosts to `http://` URLs.
 - Keep `queue_failures` working on large queue databases instead of aborting on the progress-handler limit.
