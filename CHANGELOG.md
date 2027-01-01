@@ -146,6 +146,7 @@
 - Always show the primary Qdrant findings collection count first in dashboard database statistics,
   including when it is zero or outside the top five collections.
 - Skip duplicate finding points returned by a live Qdrant scroll instead of aborting the ingestion export.
+- Return `http://hostname` for port-less recommended URLs instead of raising a `TypeError`.
 
 ## 0.2.0
 

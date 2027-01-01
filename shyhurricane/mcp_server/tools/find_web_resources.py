@@ -181,10 +181,10 @@ async def _find_recommended_urls(ctx: Context) -> Optional[List[str]]:
     results = []
     for netloc in net_locs:
         hostname, port = query_to_netloc(netloc)
-        if port % 1000 == 443:
-            results.append(f"https://{hostname}:{port}")
-        elif not port:
+        if not port:
             results.append(f"http://{hostname}")
+        elif port % 1000 == 443:
+            results.append(f"https://{hostname}:{port}")
         else:
             results.append(f"http://{hostname}:{port}")
 

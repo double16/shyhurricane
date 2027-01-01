@@ -268,6 +268,54 @@ async def test_recommended_urls_require_one_domain_and_choose_scheme_from_port(m
     ]
 
 
+@pytest.mark.parametrize("netloc,expected", [
+    ("example.com", "http://example.com"),
+    ("example.com:443", "https://example.com:443"),
+    ("example.com:8443", "https://example.com:8443"),
+    ("example.com:8080", "http://example.com:8080"),
+])
+@pytest.mark.asyncio
+async def test_recommended_urls_portless_and_scheme_from_port(monkeypatch, netloc, expected):
+    class NetlocResult:
+        def __init__(self, locations):
+            self.network_locations = locations
+
+    async def one_netloc(ctx, query):
+        return NetlocResult([netloc])
+
+    monkeypatch.setattr(resources, "find_netloc", one_netloc)
+    assert await resources._find_recommended_urls(None) == [expected]
+
+
+@pytest.mark.asyncio
+async def test_recommended_urls_host_only_fallback_and_mixed_netlocs(monkeypatch):
+    class NetlocResult:
+        def __init__(self, locations):
+            self.network_locations = locations
+
+    # Bare host as returned by the host-only fallback for records without netloc.
+    async def host_only(ctx, query):
+        return NetlocResult(["example.com"])
+
+    monkeypatch.setattr(resources, "find_netloc", host_only)
+    assert await resources._find_recommended_urls(None) == ["http://example.com"]
+
+    async def mixed_ports(ctx, query):
+        return NetlocResult(["example.com", "www.example.com:443", "api.example.com:8080"])
+
+    monkeypatch.setattr(resources, "find_netloc", mixed_ports)
+    assert await resources._find_recommended_urls(None) == [
+        "http://example.com", "https://www.example.com:443", "http://api.example.com:8080"
+    ]
+
+    # A bare host still requires a single domain.
+    async def mixed_domains(ctx, query):
+        return NetlocResult(["example.com", "other.test:443"])
+
+    monkeypatch.setattr(resources, "find_netloc", mixed_domains)
+    assert await resources._find_recommended_urls(None) is None
+
+
 def test_find_web_resources_result_and_spider_instructions():
     found = resources.find_web_resources_result(
         "query",
