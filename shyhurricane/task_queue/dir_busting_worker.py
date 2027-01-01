@@ -33,6 +33,10 @@ def dir_busting_worker(
     )
 
 
+# Bound only unterminated accumulation in the non-blocking stdout loop;
+# terminated lines delivered by readline() are processed regardless of size.
+_MAX_STDOUT_LINE_BYTES = 64 * 1024 * 1024
+
 _FUZZ_TOKEN = re.compile(r"\bFUZZ\b")
 
 
@@ -144,22 +148,48 @@ def _do_busting(
                     logger.warning(f"Queueing dir busting results: {e}", exc_info=e)
                     pass
 
+        buffer = ""
+
+        def drain_complete_lines():
+            nonlocal buffer
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                if '"request"' in line:
+                    process_stdout(line + "\n")
+            if len(buffer) > _MAX_STDOUT_LINE_BYTES:
+                logger.warning("Discarding oversized incomplete line from mitmdump (%d bytes)", len(buffer))
+                buffer = ""
+
         try:
             os.set_blocking(mitmdump_proc.stdout.fileno(), False)
             while buster_proc.poll() is None:
-                line_out = mitmdump_proc.stdout.readline()
-                if line_out:
-                    if '"request"' in line_out:
-                        process_stdout(line_out)
-                else:
+                try:
+                    chunk = mitmdump_proc.stdout.readline()
+                except (BlockingIOError, OSError):
                     time.sleep(0.2)
+                    continue
+                if not chunk:
+                    time.sleep(0.2)
+                    continue
+                buffer += chunk
+                drain_complete_lines()
             # read any buffered output
             while True:
-                line_out = mitmdump_proc.stdout.readline()
-                if not line_out:
+                try:
+                    chunk = mitmdump_proc.stdout.readline()
+                except (BlockingIOError, OSError):
                     break
-                if '"request"' in line_out:
-                    process_stdout(line_out)
+                if not chunk:
+                    break
+                buffer += chunk
+                drain_complete_lines()
+            if buffer:
+                # Unterminated trailing data at EOF: readline() previously
+                # returned such a final line directly, so try it once.
+                # Malformed fragments are skipped by process_stdout.
+                if '"request"' in buffer:
+                    process_stdout(buffer)
+                buffer = ""
         except EOFError:
             pass
 

@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Buffer non-blocking directory-busting output until a complete line is available, so partial JSON lines are no longer discarded.
 - Bound `ingest.py` health and submission requests with a timeout and exit non-zero when submissions fail or katana lines are skipped.
 - Fix `index_http_url` additional-host munging for IPv6 and userinfo URLs, so requests reach the replacement host with the original Host header.
 - Substitute every target placeholder in each expanded query, so queries containing both placeholders no longer retain one.
