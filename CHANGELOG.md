@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- Bracket IPv6 hosts in target netlocs and URLs, accept bare and bracketed IPv6 targets without a port, and make `with_port` update URL-form targets.
 - Decode alternate IPv4 encodings (decimal, hex, octal, and short forms) when classifying public targets, so encoded public addresses receive the default scan rate limit.
 - Return a well-formed empty result instead of `None` from graph queries when no result is produced, preventing crashes in graph tools.
 - HTML-escape URLs in the replay proxy 404 page to prevent reflected XSS.
