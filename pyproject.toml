@@ -19,7 +19,7 @@ dependencies = [
     "neo4j>=6.4,<7",
     "haystack-ai>=3.3,<3.5",
     "sentence-transformers-haystack>=0.2,<2.2",
-    "portalocker>=2.10,<3",
+    "portalocker>=2.10,<5",
     "pywin32>=312; sys_platform == 'win32'",
     "qdrant-client>=1.19,<2",
     "qdrant-haystack>=10.6,<13.2",
