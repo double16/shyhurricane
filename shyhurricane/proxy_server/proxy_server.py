@@ -7,6 +7,7 @@
 #
 import asyncio
 import base64
+import html
 import ipaddress
 import json
 import re
@@ -563,11 +564,15 @@ class ReplayProxy:
 
     @staticmethod
     def not_found_html(url: str, recommended_urls: Iterable[str]) -> str:
-        html = f"<html><head><title>Not Found</title></head>\n<body><h1>Not Found</h1><p>{url} not found. Try one of these:</p><ul>\n"
+        page = (
+            "<html><head><title>Not Found</title></head>\n"
+            f"<body><h1>Not Found</h1><p>{html.escape(url, quote=True)} not found. Try one of these:</p><ul>\n"
+        )
         for ru in recommended_urls:
-            html += f'<li><a href="{ru}">{ru}</a></li>\n'
-        html += "</ul></body></html>\n"
-        return html
+            escaped_ru = html.escape(ru, quote=True)
+            page += f'<li><a href="{escaped_ru}">{escaped_ru}</a></li>\n'
+        page += "</ul></body></html>\n"
+        return page
 
     @staticmethod
     async def send_simple(writer: asyncio.StreamWriter, status: int, body: bytes):

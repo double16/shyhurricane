@@ -181,6 +181,39 @@ async def test_replay_proxy_header_body_and_response_helpers():
     assert b"https://one" in writer.data
 
 
+def test_not_found_html_escapes_requested_and_recommended_urls():
+    body = srv.ReplayProxy.not_found_html(
+        'https://example.com/"><script>alert(1)</script>',
+        ['https://example.com/<b>"quoted"</b>', "https://example.com/it's"],
+    )
+
+    assert "<script>" not in body
+    assert "</script>" not in body
+    assert "<b>" not in body
+    assert '"><script>' not in body
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
+    assert 'href="https://example.com/&lt;b&gt;&quot;quoted&quot;&lt;/b&gt;"' in body
+    assert ">https://example.com/&lt;b&gt;&quot;quoted&quot;&lt;/b&gt;</a>" in body
+    assert "&#x27;" in body
+
+
+def test_not_found_html_keeps_normal_urls_as_working_links():
+    body = srv.ReplayProxy.not_found_html(
+        "https://example.com/missing",
+        ["https://example.com/", "https://example.com/alt?x=1&y=2"],
+    )
+
+    assert "<p>https://example.com/missing not found. Try one of these:</p>" in body
+    assert '<li><a href="https://example.com/">https://example.com/</a></li>' in body
+    assert '<a href="https://example.com/alt?x=1&amp;y=2">https://example.com/alt?x=1&amp;y=2</a>' in body
+    assert body.startswith("<html><head><title>Not Found</title></head>")
+    assert body.endswith("</ul></body></html>\n")
+
+    empty = srv.ReplayProxy.not_found_html("https://example.com/missing", [])
+    assert "<li>" not in empty
+    assert "<ul>\n</ul>" in empty
+
+
 @pytest.mark.asyncio
 async def test_replay_proxy_write_http11_response_filters_hop_headers_and_404():
     writer = DummyWriter()

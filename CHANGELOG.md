@@ -58,6 +58,7 @@
 
 ### Fixes
 
+- HTML-escape URLs in the replay proxy 404 page to prevent reflected XSS.
 - Preserve relationships owned by other publications when cleaning up retired graph publications.
 - Reject out-of-range or non-numeric ports and reversed port ranges in `port_scan` instead of queueing them.
 - Skip malformed stored records in the replay proxy instead of crashing, and return generic 500 responses without exception details.
