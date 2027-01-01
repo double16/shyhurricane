@@ -706,6 +706,13 @@ def batch_iterable(iterable, batch_size):
         yield batch
 
 
+def _coerce_list_parts(parts: List[str], value: Any, element_type: Type) -> List[Any]:
+    try:
+        return [element_type(part) for part in parts]
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Invalid value {value!r}: cannot coerce each element to {element_type!r}") from error
+
+
 def coerce_to_list(value: Any, element_type: Type = str) -> List[Any]:
     """
     Coerce a value to a list of elements, optionally coercing the values to the given type.
@@ -714,6 +721,9 @@ def coerce_to_list(value: Any, element_type: Type = str) -> List[Any]:
     3. JSON array, i.e. "[1,2,3]", is parsed and returned, element types are unchanged.
     4. Comma-separated strings are split, element types are coerced.
     5. Other types are stringified and treated as a comma-separated list.
+    Malformed JSON-array strings and elements that cannot be coerced to
+    ``element_type`` raise a single ``ValueError`` naming the input value,
+    instead of leaking a bare ``json.JSONDecodeError`` or coercion error.
     """
     if not value:
         return []
@@ -726,18 +736,20 @@ def coerce_to_list(value: Any, element_type: Type = str) -> List[Any]:
     if isinstance(value, str):
         # JSON-style list string: parse and return as-is
         if value.startswith("[") and value.endswith("]"):
-            return json.loads(value)
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON array string {value!r}: {error}") from error
 
         # Comma-separated string: split and coerce each element
-        parts = value.split(",")
-        return [element_type(part) for part in parts]
+        return _coerce_list_parts(value.split(","), value, element_type)
 
     # Any other iterable: just turn into list
     if isinstance(value, Iterable):
         return list(value)
 
     # Fallback: stringify, split on commas, coerce each element
-    return [element_type(part) for part in str(value).split(",")]
+    return _coerce_list_parts(str(value).split(","), value, element_type)
 
 
 def coerce_to_dict(value: Any, kv_sep: Optional[str] = None, element_sep: Optional[str] = None) -> Dict[str, Any]:
