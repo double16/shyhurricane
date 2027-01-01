@@ -58,6 +58,8 @@
 
 ### Fixes
 
+- Update managed qdrant from 1.20.3 to 1.20.4.
+
 - Support Google GenAI Haystack 8.0 retry counting, where `max_retries` counts retries after the initial attempt.
 - Serialize all `ArtifactStore` schema DDL under the existing `schema` file lock so concurrent openers of
   a fresh store no longer fail with `database schema has changed`.

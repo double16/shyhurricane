@@ -8,12 +8,12 @@
   },
   "qdrant": {
     "sha256": {
-      "aarch64-apple-darwin.tar.gz": "aa68b0cfeb32a042b12af06de72f30c550e3407c851156693b0edd64b9db9729",
-      "aarch64-unknown-linux-musl.tar.gz": "d6e2c5b7f2bd4a35a9aca8ca810bb22cae4a1eee4038cb92b458cac346c4bf41",
-      "x86_64-apple-darwin.tar.gz": "e8d1f84d8791e5e08b5920a1a968924dda3add6d3391ed84b22e905197faad73",
-      "x86_64-pc-windows-msvc.zip": "209ccb4f18e78d3b04f8b180658a6b9977261f4745a0f2bafc1425fe400c99b5",
-      "x86_64-unknown-linux-musl.tar.gz": "3d0dc4b50492afa37fb4657a605211e86c8e4c9ba53f31161f72ed5c60fc24a2"
+      "aarch64-apple-darwin.tar.gz": "35dd9ce3b22d4f5b6404997032b7fae0fc20fcce522d81ecaafb9a084658bea8",
+      "aarch64-unknown-linux-musl.tar.gz": "71d8fd04eba1f55410dd2a2445f68a52c65af2df50869c009d61d08c436d92ae",
+      "x86_64-apple-darwin.tar.gz": "aadf33e2cb28228196b7137d780a82d70171c509f9a28e9181da03aea8556be3",
+      "x86_64-pc-windows-msvc.zip": "ed34c8209086a91829e1315bb8771611ada1ea6ac92d5a3d81630dad3e33d0a0",
+      "x86_64-unknown-linux-musl.tar.gz": "fedecfafd69993441912f779323b8a016145c05ec00feafc13ca71984c09fe38"
     },
-    "version": "1.20.3"
+    "version": "1.20.4"
   }
 }
