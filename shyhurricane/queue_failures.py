@@ -2,41 +2,89 @@
 
 import argparse
 import json
+import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 from shyhurricane.persistent_queue import PERSISTENT_QUEUES
 
+logger = logging.getLogger(__name__)
+
+# VM-instruction budget for one inspection connection. The progress handler
+# returns 1 (abort) once this many instructions have run, so a pathological
+# scan cannot hang the CLI. A plain status scan costs a few instructions per
+# row when no status index exists, so the budget must comfortably cover a
+# full scan of a large queue; index-backed queries use a fraction of it.
+PROGRESS_HANDLER_BUDGET = 20_000_000
+
+_UNKNOWN_FAILURE = (None, 0, "Unknown", "Details unavailable", None, None)
+
 
 def inspect_failures(root, queue=None, limit=20, resolved=False):
     """Read bounded metadata without opening queues or decoding their payloads."""
     results = []
     for name, directory in PERSISTENT_QUEUES.items():
-        database = Path(root) / "queues" / directory / "data.db"
-        if (queue and name != queue) or not database.exists():
-            continue
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
-            connection.set_progress_handler(lambda: 1, 2_000_000)
-            present = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='queue_failure'"
-            ).fetchone()
-            fields = "f.failed_at,f.attempts,f.error_type,f.detail,f.pid,f.stage" if present else (
-                "NULL,0,'Unknown','Details unavailable',NULL,NULL"
-            )
-            join = "LEFT JOIN queue_failure f ON f.queue_id=q._id" if present else ""
-            condition = "(q.status=9 OR f.queue_id IS NOT NULL)" if resolved and present else "q.status=9"
-            rows = connection.execute(
-                f"SELECT q._id,q.status,{fields} FROM ack_queue_default q {join} "
-                f"WHERE {condition} ORDER BY q._id LIMIT ?", (limit - len(results),)
-            ).fetchall()
-            for row in rows:
-                results.append(dict(zip(
-                    ("queue", "id", "status", "failed_at", "attempts", "error_type", "detail", "pid", "stage"),
-                    (name, *row), strict=True,
-                )))
-        if len(results) >= limit:
+        remaining = limit - len(results)
+        if remaining <= 0:
             break
+        if queue and name != queue:
+            continue
+        database = Path(root) / "queues" / directory / "data.db"
+        if not database.exists():
+            continue
+        candidates = {}
+        details = {}
+        try:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+                connection.set_progress_handler(lambda: 1, PROGRESS_HANDLER_BUDGET)
+                present = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='queue_failure'"
+                ).fetchone()
+                for queue_id, status in connection.execute(
+                    "SELECT _id, status FROM ack_queue_default WHERE status=9 ORDER BY _id LIMIT ?",
+                    (remaining,),
+                ):
+                    candidates[queue_id] = status
+                if resolved and present:
+                    # Drive this branch from the small, primary-keyed failure
+                    # table instead of probing it for every queue row. Join
+                    # before LIMIT so orphan queue_failure rows without an
+                    # ack_queue_default row cannot consume a limit slot.
+                    for queue_id, status in connection.execute(
+                        "SELECT ack._id, ack.status FROM queue_failure AS failure "
+                        "JOIN ack_queue_default AS ack ON ack._id = failure.queue_id "
+                        "ORDER BY ack._id LIMIT ?",
+                        (remaining,),
+                    ):
+                        candidates[queue_id] = status
+                if present and candidates:
+                    candidate_ids = list(candidates)
+                    placeholders = ",".join("?" * len(candidate_ids))
+                    details = {
+                        row[0]: row[1:]
+                        for row in connection.execute(
+                            "SELECT queue_id,failed_at,attempts,error_type,detail,pid,stage "
+                            f"FROM queue_failure WHERE queue_id IN ({placeholders})",
+                            candidate_ids,
+                        )
+                    }
+        except sqlite3.OperationalError as error:
+            if "interrupted" not in str(error).lower():
+                raise
+            logger.warning(
+                "Queue failure inspection for %s stopped after %s instructions; "
+                "returning %d result(s) collected so far",
+                name, PROGRESS_HANDLER_BUDGET, min(len(candidates), remaining),
+            )
+        for queue_id in sorted(candidates)[:remaining]:
+            detail = details.get(queue_id, _UNKNOWN_FAILURE)
+            if detail[3] is None:
+                detail = (detail[0], detail[1], detail[2], "Details unavailable", detail[4], detail[5])
+            results.append(dict(zip(
+                ("queue", "id", "status", "failed_at", "attempts", "error_type", "detail", "pid", "stage"),
+                (name, queue_id, candidates[queue_id], *detail), strict=True,
+            )))
     return results
 
 
